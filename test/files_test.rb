@@ -204,8 +204,11 @@ class FilesTest < HeavenTest
     @lobby.files["/srv/old"] = "old"
     @lobby.script = [:cut_upload]
     r, w = IO.pipe
+    # Far more than a machine buffers between the client and the server (a
+    # loopback connection takes a few MiB, more on a busy machine), so the
+    # cut always comes before the end. Made as it is read: 75 MiB.
     writer = Thread.new do
-      w.write(BINARY * 20)
+      1024.times { w.write(BINARY) }
     rescue IOError, SystemCallError
       nil
     ensure
