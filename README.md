@@ -1,5 +1,11 @@
 # Heaven's Ruby SDK
 
+[Heaven](https://heaven.dev) gives every agent a computer: a persistent Linux
+Computer with root access, in pools that share CPU, memory and storage. Start
+with [getting started](https://heaven.dev/docs/getting-started) and the
+[SDK guide](https://heaven.dev/docs/sdks#ruby); [pricing](https://heaven.dev/pricing)
+has the prices.
+
 A client for Heaven's `/v1` HTTPS API ([HTTP API guide](https://heaven.dev/docs/http-api)):
 list, read, create and delete Computers, wait for operations, run a
 bounded command in a Computer, move files in and out of one, and send any
