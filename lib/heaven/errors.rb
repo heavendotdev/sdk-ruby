@@ -29,7 +29,9 @@ module Heaven
     attr_reader :url
     # The command the message suggests, as an ErrorAction, or nil.
     attr_reader :action
-    # Seconds to wait before sending it again (busy, rate_limited), or nil.
+    # Seconds to wait before sending it again (busy, rate_limited, and
+    # over_capacity for a server with no room, which the SDK never sends
+    # again itself), or nil.
     attr_reader :retry_after
     # The Heaven-Request-Id header, to quote to support. It is a request
     # ID to retry with only when the command takes one.

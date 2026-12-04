@@ -447,6 +447,21 @@ class ErrorsTest < HeavenTest
       assert_equal 1, fake.seen.size
     end
   end
+
+  # Its retry_after paces the caller. Sending it again is theirs to decide,
+  # with a request ID or without.
+  def test_a_purchase_refused_for_no_room_is_never_sent_again
+    [nil, "buy-1"].each do |request_id|
+      with_fake([refusal(409, kind: "over_capacity", message: "No room right now.", retry_after: 30), ok({})]) do |fake|
+        e = assert_raises(Heaven::OverCapacityError) do
+          client(fake).request(:post, "/v1/organization/capacity/create", body: { plan: 4 }, request_id: request_id)
+        end
+        assert_equal 30, e.retry_after
+        assert_equal 1, fake.seen.size
+        assert_empty @slept
+      end
+    end
+  end
 end
 
 class SafetyTest < HeavenTest
