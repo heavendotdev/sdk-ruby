@@ -177,7 +177,7 @@ A refusal raises one subclass of `Heaven::Error` per
 [kind](https://heaven.dev/docs/reference/errors):
 `InvalidError`, `UnauthenticatedError`, `DeniedError`,
 `PaymentRequiredError`, `NotFoundError`, `ConflictError`,
-`OverCapacityError`, `AccessListFullError`, `BusyError`,
+`OverCapacityError`, `BusyError`,
 `RateLimitedError`, `UnavailableError` and `UnknownOutcomeError`; a kind
 this version doesn't know is a plain `Heaven::Error` with that `kind`.
 Each keeps every field Heaven sent: `kind`, `message`, `status`,

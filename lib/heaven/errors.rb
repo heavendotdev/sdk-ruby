@@ -107,8 +107,6 @@ module Heaven
   class ConflictError < Error; def self.kind = "conflict"; end
   # +over_capacity+ (409): the pool, its storage or its host is full.
   class OverCapacityError < Error; def self.kind = "over_capacity"; end
-  # +access_list_full+ (409): a host's access list has no room.
-  class AccessListFullError < Error; def self.kind = "access_list_full"; end
   # +busy+ (429): not accepted, nothing changed; send it again shortly.
   class BusyError < Error; def self.kind = "busy"; end
   # +rate_limited+ (429): not accepted; send it again after #retry_after.
@@ -155,7 +153,7 @@ module Heaven
   # Each API kind's class.
   KINDS = [
     InvalidError, UnauthenticatedError, DeniedError, PaymentRequiredError, NotFoundError,
-    ConflictError, OverCapacityError, AccessListFullError, BusyError, RateLimitedError,
+    ConflictError, OverCapacityError, BusyError, RateLimitedError,
     UnavailableError, UnknownOutcomeError
   ].to_h { |c| [c.kind, c] }.freeze
 end
