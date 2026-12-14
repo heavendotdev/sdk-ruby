@@ -59,7 +59,7 @@ module Heaven
 
     # Set by the client: the request ID it sent, the wait a header gave, or
     # that the answer was a proxy's and not Heaven's own.
-    attr_writer :request_id, :retry_after # :nodoc:
+    attr_writer :request_id, :retry_after, :operation_id # :nodoc:
     attr_accessor :not_heavens # :nodoc:
 
     # Uncaught, the error prints its kind before its message.
@@ -77,7 +77,9 @@ module Heaven
       kind = (error["kind"] || "unknown").to_s
       action = error["action"]
       retry_after = error["retry_after"]
-      (KINDS[kind] || Error).new(
+      project_errors = { "unauthorized" => UnauthenticatedError, "forbidden" => DeniedError,
+                         "insufficient_credit" => PaymentRequiredError }
+      (KINDS[kind] || project_errors[kind] || Error).new(
         (error["message"] || kind).to_s,
         kind: kind,
         status: status,

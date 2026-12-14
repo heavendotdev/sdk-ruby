@@ -4,6 +4,7 @@ require_relative "heaven/version"
 require_relative "heaven/errors"
 require_relative "heaven/models"
 require_relative "heaven/client"
+require_relative "heaven/sandboxes"
 require_relative "heaven/files"
 require_relative "heaven/stream"
 

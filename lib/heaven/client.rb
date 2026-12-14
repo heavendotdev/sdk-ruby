@@ -53,22 +53,22 @@ module Heaven
       503 => "unavailable", 504 => "unavailable"
     }.freeze
 
-    attr_reader :base_url, :timeout, :open_timeout, :max_retries, :max_retry_wait, :computers, :operations
+    attr_reader :base_url, :timeout, :open_timeout, :max_retries, :max_retry_wait, :computers, :operations, :sandboxes
 
-    # [api_key] the bearer credential: an API key (heaven1...), a CLI
+    # [api_key] the bearer credential: a project key, an API key, a CLI
     #           sign-in's key or a signed heaven0 token. Defaults to
     #           HEAVEN_API_KEY.
     # [domain] the deployment, as the heaven program's HEAVEN_DOMAIN:
     #          heaven.dev by default.
     # [base_url] the origin to send to, overriding +domain+. http:// is
     #            accepted only for a loopback address (tests).
-    # [timeout] seconds to wait for each answer. exec answers within 30.
+    # [timeout] seconds to wait for each answer. Defaults to 90 for sandbox files, otherwise 60.
     # [open_timeout] seconds to connect, TLS included.
     # [max_retries] how many more times a request may be sent (see above);
     #               0 sends each once.
     # [max_retry_wait] the longest retry_after to wait out; a longer one
     #                  is raised at once.
-    def initialize(api_key: nil, domain: nil, base_url: nil, timeout: 60, open_timeout: 10,
+    def initialize(api_key: nil, domain: nil, base_url: nil, timeout: nil, open_timeout: 10,
                    max_retries: 2, max_retry_wait: 30)
       key = api_key || ENV.fetch("HEAVEN_API_KEY", "")
       raise ArgumentError, "No credential: pass api_key: or set HEAVEN_API_KEY." if key.empty?
@@ -77,13 +77,15 @@ module Heaven
       @origin = checked_origin(base_url)
       @base_url = @origin.to_s.chomp("/")
       @api_key = key
-      @timeout = timeout
+      @timeout = timeout || 60
+      @file_timeout = timeout || 90
       @open_timeout = open_timeout
       @max_retries = max_retries
       @max_retry_wait = max_retry_wait
       @sleeper = ->(seconds) { sleep(seconds) }
       @catalog = nil
       @catalog_lock = Mutex.new
+      @sandboxes = Sandboxes.new(self)
       @computers = Computers.new(self)
       @operations = Operations.new(self)
     end
@@ -196,6 +198,7 @@ module Heaven
       end
 
       change = method != "GET"
+      timeout ||= @file_timeout if path == "/v1/sandbox/file"
       mode = retry_mode || (!change || request_id ? :idempotent : :once)
       raise ArgumentError, "retry_mode is :idempotent or :once, not #{mode.inspect}." unless RETRY_MODES.include?(mode)
       if mode == :idempotent && change && request_id.nil?
@@ -331,7 +334,22 @@ module Heaven
         )
       end
       envelope = begin
-        raw.empty? ? nil : JSON.parse(raw)
+        if method == "GET" && target.split("?").first == "/v1/sandbox/file" && status == 200
+          { "version" => 1, "data" => raw.b }
+        else
+          data = raw.empty? ? nil : JSON.parse(raw)
+          if (target.start_with?("/v1/sandbox/") || target == "/v1/project/") && data.is_a?(Hash)
+            if [200, 202].include?(status)
+              { "version" => 1, "data" => data }
+            elsif data["error"].is_a?(String)
+              { "error" => { "kind" => data["code"], "message" => data["error"] } }
+            else
+              data
+            end
+          else
+            data
+          end
+        end
       rescue JSON::ParserError
         nil
       end
