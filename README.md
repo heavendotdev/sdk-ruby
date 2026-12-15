@@ -414,3 +414,7 @@ not copied. A test fails when a typed method's route or request ID
 differs from the catalog's (`tests/api_routes.json`,
 `internal/commandinput/request_id_commands.json`), or when
 `docs/COMMANDS.md` documents a kind with no class.
+
+To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `idle_seconds: 300, on_idle: "memory"` at creation. Use the files mode with nested VMs.
+
+Use `budget_micros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.

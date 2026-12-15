@@ -44,9 +44,9 @@ module Heaven
     end
 
     # Create and wait for running. Set +wait+ to false to return after acceptance.
-    def create(name = nil, size: nil, outbound: nil, snapshot: nil, seconds: nil, nested: nil, template: nil, template_digest: nil,
+    def create(name = nil, budget_micros: nil, size: nil, idle_seconds: nil, on_idle: nil, outbound: nil, snapshot: nil, seconds: nil, nested: nil, template: nil, template_digest: nil,
                wait: true, timeout: 60, request_id: nil)
-      data = post("/v1/sandboxes", request_id, name: name, size: size, seconds: seconds, outbound: outbound, snapshot: snapshot,
+      data = post("/v1/sandboxes", request_id, budget_micros: budget_micros, name: name, size: size, seconds: seconds, idle_seconds: idle_seconds, on_idle: on_idle, outbound: outbound, snapshot: snapshot,
                   nested: nested, template: template, template_digest: template_digest)
       box = Sandbox.new(self, data, Sandbox::RUNNING)
       wait ? box.wait(timeout: timeout) : box
