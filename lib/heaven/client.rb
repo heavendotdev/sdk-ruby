@@ -53,6 +53,15 @@ module Heaven
       503 => "unavailable", 504 => "unavailable"
     }.freeze
 
+    # A sandbox's files, whose download answers raw bytes and whose
+    # transfers get the longer file timeout.
+    SANDBOX_FILES = %r{\A/v1/sandboxes/[A-Za-z0-9_-]{1,64}/files\z}
+
+    # The project API's routes, which answer plain JSON, not Heaven's
+    # envelope.
+    PROJECT_ROUTES = %r{\A/v1/(?:sandboxes|sandbox-tickets|snapshots)(?:/|\z)|\A/v1/project/(?:wallet)?\z}
+    private_constant :SANDBOX_FILES, :PROJECT_ROUTES
+
     attr_reader :base_url, :timeout, :open_timeout, :max_retries, :max_retry_wait, :computers, :operations, :sandboxes
 
     # [api_key] the bearer credential: a project key, an API key, a CLI
@@ -178,6 +187,7 @@ module Heaven
     # raising a Heaven::Error for a refusal. Every method above goes
     # through it.
     #
+    # +method+ is GET, POST or DELETE (a change, sent without a body).
     # +path+ is an absolute path on the origin (/v1/...). +query+ is
     # encoded as the API reads it (an Array repeats its field, true and
     # false are switches); +body+ is sent as JSON, or +content+ as
@@ -192,19 +202,20 @@ module Heaven
     def request(method, path, query: nil, body: nil, content: nil, request_id: nil, retry_mode: nil, timeout: nil,
                 retry_unknown: true)
       method = method.to_s.upcase
-      raise ArgumentError, "method is GET or POST, not #{method}." unless %w[GET POST].include?(method)
+      raise ArgumentError, "method is GET, POST or DELETE, not #{method}." unless %w[GET POST DELETE].include?(method)
       if request_id && !REQUEST_ID.match?(request_id.to_s)
         raise ArgumentError, "A request ID is 1 to 128 visible ASCII characters, such as a UUID."
       end
 
       change = method != "GET"
-      timeout ||= @file_timeout if path == "/v1/sandbox/file"
+      timeout ||= @file_timeout if SANDBOX_FILES.match?(path.to_s)
       mode = retry_mode || (!change || request_id ? :idempotent : :once)
       raise ArgumentError, "retry_mode is :idempotent or :once, not #{mode.inspect}." unless RETRY_MODES.include?(mode)
       if mode == :idempotent && change && request_id.nil?
         raise ArgumentError, "Only a change sent with a request_id may be repeated after a lost answer."
       end
       raise ArgumentError, "Send body: or content:, not both." if body && content
+      raise ArgumentError, "A DELETE carries no body." if method == "DELETE" && (body || content)
 
       target = "#{checked_path(path)}#{query && !query.empty? ? "?#{encode_query(query)}" : ''}"
       headers = default_headers
@@ -306,7 +317,11 @@ module Heaven
     def send_once(method, target, payload, headers, read_timeout)
       http = connect(read_timeout)
       begin
-        req = method == "GET" ? Net::HTTP::Get.new(target, headers) : Net::HTTP::Post.new(target, headers)
+        req = case method
+              when "GET" then Net::HTTP::Get.new(target, headers)
+              when "DELETE" then Net::HTTP::Delete.new(target, headers)
+              else Net::HTTP::Post.new(target, headers)
+              end
         req.body = payload if payload
         res = http.request(req)
         raw = res.body || ""
@@ -333,12 +348,13 @@ module Heaven
           "Point base_url at the deployment's own origin.", status: status, heaven_request_id: heaven_id
         )
       end
+      path = target.split("?").first
       envelope = begin
-        if method == "GET" && target.split("?").first == "/v1/sandbox/file" && status == 200
+        if method == "GET" && SANDBOX_FILES.match?(path) && status == 200
           { "version" => 1, "data" => raw.b }
         else
           data = raw.empty? ? nil : JSON.parse(raw)
-          if (target.start_with?("/v1/sandbox/") || target == "/v1/project/") && data.is_a?(Hash)
+          if PROJECT_ROUTES.match?(path) && data.is_a?(Hash)
             if [200, 202].include?(status)
               { "version" => 1, "data" => data }
             elsif data["error"].is_a?(String)

@@ -33,7 +33,82 @@ end
 
 Use `Thread.new { box.exec("pwd") }` and read the thread's `value` to run concurrently. For detached work save the ticket from `api.create(wait: false)` and call `api.ticket(ticket).wait` later. A `Heaven::SandboxTimeout` exposes the last `handle`.
 
-Check the current project and allowed actions with `api.project`. For a suspended sandbox, `box.storage` returns the storage record. Paused and stopped sandboxes have free storage with no expiration. We’ll email you at least 30 days before introducing storage charges or retention limits.
+Check the current project and allowed actions with `api.project`. For a suspended sandbox, `box.storage` returns the storage record. Storage is free for paused sandboxes, stopped sandboxes and named snapshots. None of them expire. We’ll email you at least 30 days before introducing storage charges or retention limits.
+
+### Fork a stopped sandbox
+
+Use `child = stopped.fork` on the handle returned by stop. The new sandbox
+has its own disk, identity and bill. The parent stays stopped. The disk
+copy includes saved credentials. Grant `fork` and `create`, plus `status`
+to wait for the child.
+
+### Stop, suspend and delete
+
+`stop` keeps the sandbox's files and works on the default size. `start`
+brings it back. `suspend` saves memory for non-nested sandboxes.
+`resume` brings the processes back.
+
+```ruby
+saved = api.create(size: "small", seconds: 600)
+saved.suspend                # waits for persistence "memory"
+saved.resume(size: "small", seconds: 600)   # waits for phase "running"
+saved.delete                 # waits for outcome "destroyed"
+
+box = api.create(seconds: 600)
+box.stop                     # waits for persistence "files"
+box.start
+box.delete
+```
+
+Start and resume keep the original size, nesting mode and template version.
+For a prepared template, take `size`, `nested`, the template ID and its digest
+from the same project offer in `hvn sandbox templates --json`.
+
+```ruby
+api.create(size: size, nested: nested, template: id, template_digest: digest)
+```
+
+A finished stop or suspend reports phase `closed`, outcome `suspended`
+and its `persistence`. The wait requires `files` after `stop` and
+`memory` after `suspend`. Memory is kept only when the server reports
+`memory`. A missing or different persistence raises
+`Heaven::SandboxFailed` and nothing falls back to disk. The error's
+`handle` is the last snapshot, `operation_id` is the ticket and `body`
+is the status as sent. `start` and `resume` require phase `running`, and
+`delete` requires outcome `destroyed`, or they raise the same error.
+`destroy` is the same as `delete`. `api.connect(id)` reports phase
+`suspended` and the `persistence` of a stopped or suspended sandbox.
+
+| Method | Request |
+| --- | --- |
+| `api.create(name, size:, seconds:)` | `POST /v1/sandboxes` |
+| `api.list` | `GET /v1/sandboxes` |
+| `api.connect(name_or_id)` | `GET /v1/sandboxes/ID` |
+| `api.ticket(ticket)`, `box.wait` | `GET /v1/sandbox-tickets/TICKET` |
+| `box.cancel` | `POST /v1/sandbox-tickets/TICKET/cancel` |
+| `box.stop`, `box.suspend` | `POST /v1/sandboxes/ID/stop`, `.../suspend` |
+| `box.start(size:, seconds:)`, `box.resume(size:, seconds:)` | `POST /v1/sandboxes/ID/start`, `.../resume` |
+| `box.delete`, `box.destroy` | `DELETE /v1/sandboxes/ID` |
+| `box.exec(command)`, `box.result(job)`, `box.logs(job, offset:)` | `POST .../exec`, `GET .../jobs/JOB`, `GET .../jobs/JOB/logs` |
+| `box.read_file(path)`, `box.write_file(path, bytes)` | `GET` and `POST .../files?path=PATH` |
+| `box.preview(port)`, `box.previews`, `box.withdraw(name, revision)` | `POST .../previews`, `GET .../previews`, `POST .../previews/withdraw` |
+| `box.storage(save:)`, `box.quote(seconds)`, `box.extend_storage(quote)` | `GET .../storage`, `POST .../storage/quote`, `POST .../storage/extend` |
+
+Names, IDs, tickets and job IDs are 1 to 64 ASCII letters, digits,
+dashes or underscores. Anything else raises `ArgumentError` before a
+request is sent. Each change carries an `Idempotency-Key`, `delete`
+included. Pass `request_id:` to repeat exactly the same change. The SDK
+repeats a change only on its own route with its own key, and a wait
+only reads its ticket.
+
+### Detached changes and timeouts
+
+Every lifecycle method takes `wait: false`, `timeout:` and
+`request_id:`. With `wait: false` it returns the accepted handle, and
+`handle.wait` later applies the same check. So does the `handle` of a
+`Heaven::SandboxTimeout`. `api.ticket(ticket).wait` reads a saved ticket
+without a check, so compare `phase`, `status["outcome"]` and
+`persistence` yourself.
 
 ### Resume an interrupted wait
 
@@ -49,15 +124,24 @@ start new work.
 
 A timeout only stops the local wait. If creation times out before the
 cleanup block starts, reconnect by ticket. You can cancel queued work
-with the `cancel` scope or destroy the sandbox if it started. Once
-entered, the block destroys its sandbox on exit even if a command times
+with `cancel` or delete the sandbox if it started. Once
+entered, the block deletes its sandbox on exit even if a command times
 out. To keep work across disconnects, create the sandbox outside that
 block and save its stable ID and ticket.
 
 List entries expose the RFC 3339 creation time in `box.created_at`, or
-`nil` when absent. File transfers support up to 1 MiB. Read logs from
+`nil` when absent. The single-call file methods support up to 1 MiB. Read logs from
 the next byte offset while pending. Web previews are private by default.
 Only share an expiring link or make a preview public when intended.
+
+Use `box.transfer` for [resumable transfers](https://runtime.heaven.dev/docs/files#resumable) under `/work`.
+Keep the ticket returned by `start`. Send up to 512 KiB of bytes per chunk
+and verify the whole file with a SHA-256 digest at `commit`.
+
+### Limit outbound access
+
+With SDK 0.4.0, use `outbound: "off"` at creation to disable outbound access.
+The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
 
 ## Computers
 
