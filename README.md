@@ -1,33 +1,41 @@
-# Heaven's Ruby SDK
+# Heaven Ruby SDK
 
-[Heaven](https://heaven.dev) gives every agent a computer: a persistent Linux
-Computer with root access, in pools that share CPU, memory and storage. Start
-with [getting started](https://heaven.dev/docs/getting-started) and the
-[SDK guide](https://heaven.dev/docs/sdks#ruby); [pricing](https://heaven.dev/pricing)
-has the prices.
+Fast, reliable, and cheap sandboxes for coding agents.
 
-A client for Heaven's `/v1` HTTPS API ([HTTP API guide](https://heaven.dev/docs/http-api)):
-list, read, create and delete Computers, wait for operations, run a
-bounded command in a Computer, move files in and out of one, and send any
-other command by its catalog name. It uses only Ruby's standard library and needs Ruby 3.2 or newer.
+Run tests in a Linux VM from Ruby. Disconnect while a job runs,
+retrieve its output by ID and [save the sandbox](https://heaven.dev/docs/saves) for later.
 
-Install it with `gem install heaven-sdk`, or `gem "heaven-sdk"` in a Gemfile.
+[Quickstart](https://heaven.dev/docs/getting-started) | [Ruby guide](https://heaven.dev/docs/sdks#ruby) | [Prices](https://heaven.dev/docs/spending#prices)
+
+## Installation
+
+Use Ruby 3.2 or newer. Run `gem install heaven-sdk` or add `gem "heaven-sdk"` to your Gemfile.
+The SDK uses only the standard library.
 
 ## Project sandboxes
 
-Set a spending cap and fund your project in the dashboard. Create a project
-key with `create`, `status`, `exec`, `result` and `destroy` for this example.
-Set `HEAVEN_DOMAIN` to the **API host** in your project's **Settings**
-(hostname only) and `HEAVEN_API_KEY` to the project key. The example creates
-a temporary sandbox, runs a command and destroys the sandbox when the block exits.
+For local development, [install the CLI](https://heaven.dev/docs/cli#install)
+and run `hvn auth login` once. The SDK uses your selected project.
+After `hvn project use`, restart your program.
+
+For apps and CI, set `HEAVEN_API_KEY` to a [project key](https://heaven.dev/docs/keys#permissions)
+with `create`, `status`, `exec`, `result` and `destroy`. A key takes precedence
+over your CLI sign-in. For another deployment, also set `HEAVEN_DOMAIN` to
+its API hostname.
+
+This [example](https://github.com/heavendotdev/sdk-ruby/blob/main/examples/quickstart.rb)
+creates a sandbox with a 60-second running limit. It starts `uname -s`,
+looks up the result by job ID, prints `Linux` and requests deletion on exit.
 
 ```ruby
 require "heaven"
 
 api = Heaven::Client.new.sandboxes
 api.with_sandbox(seconds: 60) do |box|
-  job = box.exec("printf hello", wait: false)
-  puts box.result(job.job).wait.text
+  job = box.exec("uname -s", wait: false)
+  result = box.result(job.job).wait
+  raise result.text unless result.exit_code.zero?
+  print result.text
 end
 ```
 
@@ -140,10 +148,21 @@ and verify the whole file with a SHA-256 digest at `commit`.
 
 ### Limit outbound access
 
-With SDK 0.4.0, use `outbound: "off"` at creation to disable outbound access.
+Use `outbound: "off"` at creation to disable outbound access.
 The setting survives a restart or resume. See [outbound access](https://runtime.heaven.dev/docs/sandboxes#outbound).
 
-## Computers
+### Limit spending
+
+To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `idle_seconds: 300, on_idle: "memory"` at creation. Use the files mode with nested VMs.
+
+Use `budget_micros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.
+
+## Legacy Computers
+
+The following methods use the original Pools service and its own credentials.
+Project keys work with the sandbox API above. If you still use Computers,
+[export your work](https://pools.heaven.dev/docs/snapshots#export) before
+the service closes on December 23, 2026.
 
 ```ruby
 require "heaven"
@@ -160,17 +179,6 @@ end
 client.computers.each(pool: "web", states: ["failed"]) { |c| puts "#{c.name}: #{c.state_message}" }
 
 client.computers.delete("blog")
-```
-
-[`examples/quickstart.rb`](examples/quickstart.rb) creates a Computer,
-waits for it, runs two commands in it and deletes it. It deletes only the
-Computer its own create made, by that Computer's ID, however the run ends,
-and says so when that delete fails; a name already taken is refused and
-left alone. The Computer uses your pool's capacity while
-it exists.
-
-```sh
-HEAVEN_API_KEY=heaven1... ruby examples/quickstart.rb my-scratch-box web
 ```
 
 | Method | Request | Answers |
@@ -191,10 +199,10 @@ HEAVEN_API_KEY=heaven1... ruby examples/quickstart.rb my-scratch-box web
 
 Each typed answer keeps the whole decoded `data` in `raw`, so a field
 Heaven adds is there before the SDK names it; every field is described
-in [OpenAPI specification](https://heaven.dev/docs/openapi.json). `create` makes one
+in [OpenAPI specification](https://pools.heaven.dev/docs/openapi.json). `create` makes one
 Computer. For `count`, `names` or `dry_run`, and every other command, use
 `command` with the fields as the [command
-reference](https://heaven.dev/docs/reference/commands) names them:
+reference](https://pools.heaven.dev/docs/reference/commands) names them:
 
 ```ruby
 client.command("pool rename", { pool: "web", name: "www" })
@@ -206,7 +214,7 @@ client.command("pool view", { pool: "web" }).data
 program does, and sends each command, or its alias, to its route. A
 command added to Heaven works without a new SDK release.
 
-### Waiting
+#### Waiting
 
 `operations.wait` asks Heaven to wait (`wait=true`, at most 10 minutes
 a request) and answers the operation when it finishes. When the time is
@@ -224,7 +232,7 @@ ended `failed` or `superseded`, and `Heaven::WaitTimeoutError` when it
 was still `accepted` at the deadline. Both carry the `operation` and the
 create's `request_id`.
 
-### Running commands
+#### Running commands
 
 `exec` runs one command line, as `ssh NAME CMD` does, within 30 seconds
 and 1 MiB of output. `output` is the combined output as bytes (`""` for a
@@ -235,7 +243,7 @@ up to 1 MiB goes in the JSON body; more is sent as the request body.
 written; a job that must outlast the connection starts itself in the
 background (`nohup CMD >LOG 2>&1 &`) and is checked with another `exec`.
 
-### Streamed commands
+#### Streamed commands
 
 ```ruby
 status = client.exec_stream("blog", "make test") do |stream, data|
@@ -266,7 +274,7 @@ status = client.exec_stream("blog", "make test") # without a block: to $stdout a
   lobby stops a streamed command after an hour, and the minute more lets
   its last line arrive), apart from the client's `timeout`.
 
-### Files
+#### Files
 
 ```ruby
 client.upload_file("blog", "site.tar", "/srv/site.tar", mode: 0o644)
@@ -301,10 +309,10 @@ stream, so a file of any size takes the same memory.
   `UnavailableError`) whose `bytes` is how many the IO got, and the IO
   keeps them. It is sent again by itself only while nothing was written.
 
-## Errors
+### Errors
 
 A refusal raises one subclass of `Heaven::Error` per
-[kind](https://heaven.dev/docs/reference/errors):
+[kind](https://pools.heaven.dev/docs/reference/errors):
 `InvalidError`, `UnauthenticatedError`, `DeniedError`,
 `PaymentRequiredError`, `NotFoundError`, `ConflictError`,
 `OverCapacityError`, `BusyError`,
@@ -333,10 +341,10 @@ Computers refuses the whole delete (`NotFoundError`), and none is deleted. A red
 Bad arguments (an unknown command, a malformed request ID, a path off the
 origin) raise `ArgumentError` before anything is sent.
 
-## Request IDs and retries
+### Request IDs and retries
 
 A change that takes a request ID (`create`, `delete`, `restart`, the
-snapshot changes and purchases: [HTTP API guide](https://heaven.dev/docs/reference/retries))
+snapshot changes and purchases: [HTTP API guide](https://pools.heaven.dev/docs/reference/retries))
 always carries one as its `Idempotency-Key`: yours, or one the SDK makes,
 which the answer and any error carry. A request ID is 1 to 128 visible
 ASCII characters. Sending the change again with the same ID answers the
@@ -365,7 +373,7 @@ A change without a request ID whose answer is lost, cut short or not
 Heaven's raises `UnknownOutcomeError` and is never sent again. A command
 in `exec` may have run, so check inside the Computer before repeating it.
 
-## Timeouts
+### Timeouts
 
 `Heaven::Client.new(timeout: 60, open_timeout: 10)`: 10 seconds to
 connect (TLS included) and 60 to answer, which covers Heaven's 30 seconds
@@ -375,7 +383,7 @@ its wait plus 30 seconds. A timeout before the answer is a lost answer
 (above): a read is sent again, a change without a request ID is
 `UnknownOutcomeError`.
 
-## The credential
+### The credential
 
 - The key goes only to the client's origin, over HTTPS. `http://` is
   refused except to a loopback address (tests), which never goes through
@@ -386,7 +394,7 @@ its wait plus 30 seconds. A timeout before the answer is a lost answer
   query, fragment, `@` or `..` is refused.
 - `inspect` and `to_s` show the origin, never the key.
 
-## Not in this version
+### Not in this version
 
 - Resuming a streamed `exec` whose stream was cut.
 - `export`, a Computer's whole disk.
@@ -414,7 +422,3 @@ not copied. A test fails when a typed method's route or request ID
 differs from the catalog's (`tests/api_routes.json`,
 `internal/commandinput/request_id_commands.json`), or when
 `docs/COMMANDS.md` documents a kind with no class.
-
-To [pause after five quiet minutes](https://runtime.heaven.dev/docs/sandboxes#idle), pass `idle_seconds: 300, on_idle: "memory"` at creation. Use the files mode with nested VMs.
-
-Use `budget_micros` at creation to [cap lifetime sandbox compute](https://runtime.heaven.dev/docs/spending#sandbox-cap) in US microdollars. Each run must fit the remaining amount.

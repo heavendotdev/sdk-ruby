@@ -28,5 +28,10 @@ for t in test/*_test.rb; do HEAVEN_SDK_INSTALLED=1 "$RUBY" -w -Itest "$t"; done
 
 echo "== a consumer outside the repository"
 mkdir "$work/app"
-cp test/consumer/consumer_test.rb test/fake_heaven.rb examples/quickstart.rb "$work/app/"
-(cd "$work/app" && "$RUBY" -w consumer_test.rb "$work/app/quickstart.rb")
+cp test/consumer/consumer_test.rb test/fake_heaven.rb examples/legacy_computers.rb "$work/app/"
+(cd "$work/app" && "$RUBY" -w consumer_test.rb "$work/app/legacy_computers.rb")
+
+# Bundler hides undeclared gems, including base64 since Ruby 3.4.
+echo "== load the installed gem with Bundler"
+echo 'gem "heaven-sdk", path: Dir["../gems/gems/heaven-sdk-*"].fetch(0)' >"$work/app/Gemfile"
+(cd "$work/app" && "$RUBY" -rbundler/setup -e 'require "heaven"')

@@ -4,15 +4,16 @@ require "ipaddr"
 require "json"
 require "net/http"
 require "securerandom"
+require "time"
+require "pathname"
 require "uri"
 
 module Heaven
-  # A client for one Heaven deployment's /v1 API (docs/API.md).
+  # A client for running commands in Heaven sandboxes. Use #sandboxes with a CLI sign-in or project key to
+  # run commands, retrieve job results and transfer files.
   #
-  # Its typed methods cover Computers (#computers), operations
-  # (#operations) and #exec; #command sends any command in the catalog by
-  # its name, routed by the catalog GET /v1/command/ answers, so a command
-  # added to Heaven works without a new SDK release.
+  # The Computer API (#computers, #operations, #exec and #command) and
+  # the following retry rules apply to legacy pools.
   #
   # Retries follow docs/API.md, "Retries":
   #
@@ -66,7 +67,8 @@ module Heaven
 
     # [api_key] the bearer credential: a project key, an API key, a CLI
     #           sign-in's key or a signed heaven0 token. Defaults to
-    #           HEAVEN_API_KEY.
+    #           HEAVEN_API_KEY. Without a key or an explicit address,
+    #           sandbox requests use the project saved by hvn auth login.
     # [domain] the deployment, as the heaven program's HEAVEN_DOMAIN:
     #          heaven.dev by default.
     # [base_url] the origin to send to, overriding +domain+. http:// is
@@ -79,8 +81,12 @@ module Heaven
     #                  is raised at once.
     def initialize(api_key: nil, domain: nil, base_url: nil, timeout: nil, open_timeout: 10,
                    max_retries: 2, max_retry_wait: 30)
-      key = api_key || ENV.fetch("HEAVEN_API_KEY", "")
-      raise ArgumentError, "No credential: pass api_key: or set HEAVEN_API_KEY." if key.empty?
+      key = api_key || ENV["HEAVEN_API_KEY"]
+      if key.nil? && domain.nil? && base_url.nil?
+        base_url, @login_token, @project = project_login
+      elsif key.to_s.empty?
+        raise ArgumentError, "No credential: pass api_key: or set HEAVEN_API_KEY."
+      end
 
       base_url ||= "https://#{domain || ENV.fetch('HEAVEN_DOMAIN', nil) || DEFAULT_DOMAIN}"
       @origin = checked_origin(base_url)
@@ -217,8 +223,20 @@ module Heaven
       raise ArgumentError, "Send body: or content:, not both." if body && content
       raise ArgumentError, "A DELETE carries no body." if method == "DELETE" && (body || content)
 
-      target = "#{checked_path(path)}#{query && !query.empty? ? "?#{encode_query(query)}" : ''}"
+      path = checked_path(path)
       headers = default_headers
+      if @login_token
+        unless PROJECT_ROUTES.match?(path) && !path.include?("%")
+          raise ArgumentError, "Use an API key for calls outside the signed-in project."
+        end
+        query = query.to_h.transform_keys(&:to_s)
+        if query.key?("project") && query["project"] != @project
+          raise ArgumentError, "Choose the project with hvn project use."
+        end
+        query["project"] = @project
+        headers["Authorization"] = "Bearer #{@login_token}"
+      end
+      target = "#{path}#{query && !query.empty? ? "?#{encode_query(query)}" : ''}"
       payload = nil
       if body
         payload = JSON.generate(body)
@@ -284,6 +302,42 @@ module Heaven
     CONNECTION_ERRORS = [SystemCallError, IOError, EOFError, OpenSSL::SSL::SSLError, Net::HTTPBadResponse,
                          Zlib::Error].freeze
     private_constant :CONNECTION_ERRORS
+
+    # Pin the project and origin of the browser approval saved by hvn.
+    def project_login
+      error = "Run hvn auth login or set HEAVEN_API_KEY."
+      dir = ENV["XDG_CONFIG_HOME"]
+      dir = File.join(Dir.home, ".config") if dir.to_s.empty?
+      dir = ENV.fetch("LOCALAPPDATA") if File::ALT_SEPARATOR == "\\"
+      root = Pathname.new(dir) / "heaven"
+      raise ArgumentError unless root.absolute?
+      host = begin
+        (root / "hvn-host").read.strip
+      rescue Errno::ENOENT
+        (root / "project-host").read.strip
+      end
+      raise ArgumentError if host.include?("..") || !/\A[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?\z/.match?(host)
+      unless ["", host].include?(ENV["HEAVEN_DOMAIN"].to_s)
+        error = "HEAVEN_DOMAIN differs from your hvn login. Run hvn auth login --host HOST."
+        raise ArgumentError
+      end
+      path = root / "sign-in" / "#{host}.json"
+      session = JSON.parse(path.read)
+      raise ArgumentError unless session["id"].is_a?(String) && !session["id"].empty?
+      raise ArgumentError unless /\Ahcli_[A-Za-z0-9_-]+\z/.match?(session["token"]) && Time.iso8601(session["expires_at"]) > Time.now
+
+      error = "Run hvn project use to select a project."
+      choice = JSON.parse(File.read("#{path}.project"))
+      project = choice["project"]
+      raise ArgumentError unless choice["session"] == session["id"] && /\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z/.match?(project)
+      unless ["", project].include?(ENV["HEAVEN_PROJECT_ID"].to_s)
+        error = "HEAVEN_PROJECT_ID differs from the project selected with hvn project use."
+        raise ArgumentError
+      end
+      ["https://#{host}", session["token"], project]
+    rescue SystemCallError, JSON::ParserError, KeyError, ArgumentError, TypeError, NoMethodError
+      raise ArgumentError, error, cause: nil
+    end
 
     def default_headers
       {

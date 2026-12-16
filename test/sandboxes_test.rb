@@ -91,6 +91,16 @@ class SandboxesTest < HeavenTest
     end
   end
 
+  def test_binary_transfer_uses_strict_base64
+    with_fake([[200, RUNNING], [200, { data: "/wA=" }], [200, { data: "invalid!" }]]) do |fake|
+      box = client(fake).sandboxes.connect("s")
+      bytes = "\xff\x00".b
+      assert_equal bytes, box.transfer("chunk", data: bytes)["data"]
+      assert_equal "/wA=", fake.seen[1].json["data"]
+      assert_raises(ArgumentError) { box.transfer("chunk") }
+    end
+  end
+
   def test_project_wallet_storage_and_automatic_job_id
     storage = { storage: { save: "save", quote: "price", maximum: 20 } }
     with_fake([[200, { selected: "p" }], [200, { available: 5 }], [200, RUNNING], [200, storage], [200, storage],

@@ -1,7 +1,5 @@
 # frozen_string_literal: true
 
-require "base64"
-
 module Heaven
   # Local wait expired. Resume with +handle.wait+ or reconnect by ID.
   class SandboxTimeout < Error
@@ -238,7 +236,7 @@ module Heaven
     # Read a chunk of bytes. Continue at the returned next offset while pending.
     def logs(job, offset: 0)
       data = @api.get(@api.job_path(id, job, "logs"), operation: job, offset: offset)
-      data.merge("output" => Base64.strict_decode64(data["output"].to_s))
+      data.merge("output" => data["output"].to_s.unpack1("m0"))
     end
 
     # Send one transfer step. Keep the ticket from start. Send at most 512 KiB
@@ -247,8 +245,8 @@ module Heaven
       raise ArgumentError, "Transfer chunk exceeds 512 KiB" if data && data.bytesize > 512 * 1024
 
       out = @api.post(@api.sandbox_path(id, "transfer"), nil, transfer: step, ticket: ticket,
-                      data: data && Base64.strict_encode64(data))
-      out.key?("data") ? out.merge("data" => Base64.strict_decode64(out["data"])) : out
+                      data: data && [data].pack("m0"))
+      out.key?("data") ? out.merge("data" => out["data"].unpack1("m0")) : out
     end
 
     # Read the guest file as a binary string.
@@ -308,7 +306,7 @@ module Heaven
       @sandbox = sandbox
       @job = data.fetch("job")
       @pending = data.fetch("pending", false)
-      @output = Base64.strict_decode64(data["output"].to_s)
+      @output = data["output"].to_s.unpack1("m0")
       @exit_code = data["exit_code"]
     end
 

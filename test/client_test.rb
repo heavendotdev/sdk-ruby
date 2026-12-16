@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "tmpdir"
 require_relative "test_helper"
 
 class ReadsTest < HeavenTest
@@ -481,11 +482,41 @@ class SafetyTest < HeavenTest
     refute_includes c.to_s, KEY
   end
 
-  def test_no_credential_is_refused
-    old = ENV.delete("HEAVEN_API_KEY")
-    assert_raises(ArgumentError) { Heaven::Client.new }
+  def test_project_login
+    saved = ENV.to_h
+    Dir.mktmpdir do |dir|
+      ENV.replace("XDG_CONFIG_HOME" => dir, "LOCALAPPDATA" => dir)
+      assert_raises(ArgumentError) { Heaven::Client.new }
+      root = File.join(dir, "heaven")
+      FileUtils.mkdir_p(File.join(root, "sign-in"))
+      File.write(File.join(root, "hvn-host"), "runtime.example\n")
+      path = File.join(root, "sign-in/runtime.example.json")
+      File.write(path, '{"id":"current","token":"hcli_fixture","expires_at":"2099-01-01T00:00:00Z"}')
+      File.write("#{path}.project", '{"session":"current","project":"11111111-2222-4333-8444-555555555555"}')
+      api = Heaven::Client.new
+      seen = []
+      api.define_singleton_method(:send_once) do |_, target, _, headers, _|
+        seen << [target, headers["Authorization"]]
+        Struct.new(:data).new({ "sandboxes" => [] })
+      end
+      assert_equal "https://runtime.example", api.base_url
+      assert_empty api.sandboxes.list
+      assert_equal [["/v1/sandboxes?project=11111111-2222-4333-8444-555555555555", "Bearer hcli_fixture"]], seen
+      assert_raises(ArgumentError) { api.request(:get, "/v1/computer/") }
+      ENV["HEAVEN_PROJECT_ID"] = "other"
+      assert_match(/HEAVEN_PROJECT_ID/, assert_raises(ArgumentError) { Heaven::Client.new }.message)
+      ENV.delete("HEAVEN_PROJECT_ID")
+      File.write("#{path}.project", '{"session":"old","project":"11111111-2222-4333-8444-555555555555"}')
+      assert_match(/project use/, assert_raises(ArgumentError) { Heaven::Client.new }.message)
+      File.write(path, '{"id":"current","token":"hcli_fixture","expires_at":"2001-01-01T00:00:00Z"}')
+      assert_match(/auth login/, assert_raises(ArgumentError) { Heaven::Client.new }.message)
+      ENV["HEAVEN_DOMAIN"] = "other.example"
+      assert_match(/HEAVEN_DOMAIN/, assert_raises(ArgumentError) { Heaven::Client.new }.message)
+      ENV["HEAVEN_API_KEY"] = "explicit"
+      assert_equal "https://other.example", Heaven::Client.new.base_url
+    end
   ensure
-    ENV["HEAVEN_API_KEY"] = old if old
+    ENV.replace(saved)
   end
 
   def test_a_redirect_is_never_followed

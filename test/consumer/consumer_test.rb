@@ -88,6 +88,22 @@ class ConsumerTest < Minitest::Test
     lobby.fake.close
   end
 
+  def test_the_installed_quickstart_recovers_the_result_and_deletes_the_sandbox
+    box = { sandbox: "s", ticket: "t", phase: "running" }
+    job = { sandbox: "s", job: "j" }
+    fake = FakeHeaven.new([[200, box], [202, job.merge(pending: true)],
+                           [200, job.merge(exit_code: 0, output: ["Linux\n"].pack("m0"))],
+                           [200, box.merge(phase: "closed", outcome: "destroyed")]])
+    api = Heaven::Client.new(api_key: "project-test", base_url: fake.url)
+    path = File.join(Gem.loaded_specs.fetch("heaven-sdk").full_gem_path, "examples/quickstart.rb")
+    out, = capture_io { Heaven::Client.stub(:new, api) { load path } }
+    assert_equal "Linux\n", out
+    assert_equal "/v1/sandboxes/s/jobs/j", fake.seen[2].path
+    assert_equal ["DELETE", "/v1/sandboxes/s"], [fake.seen.last.method, fake.seen.last.path]
+  ensure
+    fake.close
+  end
+
   def test_the_example_deletes_only_the_computer_it_created
     lobby = Lobby.new
     out = run_example(lobby, "scratch-box")
