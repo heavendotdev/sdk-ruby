@@ -3,10 +3,9 @@
 # Run hvn auth login once or set HEAVEN_API_KEY.
 require "heaven"
 
-api = Heaven::Client.new.sandboxes
-api.with_sandbox(seconds: 60) do |box|
-  job = box.exec("uname -s", wait: false)
-  result = box.result(job.job).wait
-  raise result.text unless result.exit_code.zero?
-  print result.text
+Heaven::Client.new.sandboxes.with_sandbox do |box|
+  job = box.exec("uname -s")
+  raise job.stderr unless job.exit_code.zero?
+
+  print job.stdout
 end

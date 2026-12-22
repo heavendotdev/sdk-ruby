@@ -7,17 +7,19 @@ api = Heaven::Client.new(base_url: ENV.fetch("HEAVEN_TEST_ORIGIN"), api_key: ENV
 project = api.project
 raise "wrong project selected" unless project.fetch("selected") == project.fetch("project").fetch("id")
 
-size = ENV["HEAVEN_TEST_MEMORY_SIZE"]
-options = { size: size, request_id: "smoke-#{Heaven.new_request_id}", seconds: 60, wait: false }
+memory = ENV["HEAVEN_TEST_MEMORY_SIZE"]
+options = { size: memory, idempotency_key: "smoke-#{Heaven.new_idempotency_key}", stop_after_seconds: 60,
+            labels: { test: "smoke" }, wait: false }
 accepted = api.create(**options)
 begin
   repeated = api.create(**options)
-  raise "create retry changed the target" unless repeated.id == accepted.id && repeated.ticket == accepted.ticket
+  raise "create retry changed the target" unless repeated.id == accepted.id && repeated.run == accepted.run
 
-  box = api.ticket(accepted.ticket).wait
-  raise "ticket did not reach running" unless box.phase == "running" && box.id == accepted.id
-  raise "reconnect changed sandbox" unless api.connect(box.id).id == box.id
-  raise "missing sandbox" unless api.list.any? { _1.id == box.id }
+  accepted.wait
+  box = api.get_run(accepted.run)
+  raise "the run did not reach running" unless box.state == "running" && box.id == accepted.id
+  raise "the name led to another sandbox" unless api.get(box.name).id == box.id
+  raise "missing sandbox" unless api.list(state: "running", labels: { test: "smoke" }).any? { _1.id == box.id }
 
   file = "/var/tmp/heaven-sdk-smoke"
   bytes = "\x00\xffA".b
@@ -25,23 +27,24 @@ begin
   raise "file differed after download" unless box.read_file(file) == bytes
 
   job = box.exec("printf smoke", wait: false)
-  result = box.result(job.job).wait
-  raise "command failed" unless result.exit_code.zero? && result.text == "smoke"
+  result = box.result(job.id).wait
+  raise "command failed" unless result.exit_code.zero? && result.stdout == "smoke"
+  raise "logs repeated what was read" unless box.logs(job.id, after: result.next).stdout.empty?
+  raise "missing balance" unless api.wallet.key?("available_micros")
 
-  logs = box.logs(job.job)
-  raise "logs differed from result" unless logs["output"] == result.output && logs["next"] == 5
-  raise "missing balance" unless api.wallet.key?("available")
-
-  # Stop keeps files on the default size.
-  raise "stop did not keep files" unless box.stop.persistence == "files"
-  parked = api.connect(box.id)
-  raise "stopped sandbox not saved" unless parked.phase == "suspended" && parked.persistence == "files"
-  raise "start did not run" unless box.start(size: size, seconds: 60).phase == "running"
+  # Every size keeps its files. A second stop changes nothing.
+  2.times { raise "stop did not keep files" unless box.stop.state == "stopped" }
+  raise "start did not run" unless box.start(stop_after_seconds: 60).state == "running"
   raise "file lost across stop" unless box.read_file(file) == bytes
-  if size
-    raise "suspend did not keep memory" unless box.suspend.persistence == "memory"
-    raise "resume did not run" unless box.resume(size: size, seconds: 60).phase == "running"
+  if memory
+    timed = box.update(idle_timeout_seconds: 600, stop_after_seconds: 3600).status
+    raise "update did not set the times" unless timed["idle_timeout_seconds"] == 600 && timed["stop_at"]
+
+    timed = box.update(stop_after_seconds: 0).status
+    raise "update changed the wrong time" if timed["idle_timeout_seconds"] != 600 || timed["stop_at"]
+    raise "pause did not keep memory" unless box.pause.state == "paused"
+    raise "resume did not run" unless box.resume(stop_after_seconds: 60).state == "running"
   end
 ensure
-  accepted.delete
+  raise "delete left the sandbox" unless accepted.delete.state == "deleted"
 end

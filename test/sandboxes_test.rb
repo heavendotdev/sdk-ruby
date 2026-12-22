@@ -1,282 +1,212 @@
 # frozen_string_literal: true
 
+require "timeout"
 require_relative "test_helper"
 
 class SandboxesTest < HeavenTest
-  RUNNING = { sandbox: "s", ticket: "t", pending: false, phase: "running" }.freeze
-  QUEUED = RUNNING.merge(pending: true, phase: "queued").freeze
-  CLOSED = RUNNING.merge(phase: "closed", outcome: "destroyed").freeze
-  CANCELLED = RUNNING.merge(phase: "closed", outcome: "cancelled").freeze
-  STOPPED = RUNNING.merge(phase: "closed", outcome: "suspended", persistence: "files").freeze
-  SUSPENDED = STOPPED.merge(persistence: "memory").freeze
+  def test_create_sends_what_was_set_and_waits_for_its_own_run
+    client, fake = serve(sandbox("queued", run: "r1"), sandbox("starting", run: "r1"), sandbox("running", run: "r1"))
+    box = client.sandboxes.create("web", size: "small", stop_after_seconds: 60, idle_timeout_seconds: 0,
+                                         labels: { team: "web" }, budget_micros: 5, outbound: "off", idempotency_key: "k")
+    assert_equal %w[running 2026-12-21T17:20:04Z], [box.state, box.created_at]
+    assert_equal({ "name" => "web", "size" => "small", "stop_after_seconds" => 60, "idle_timeout_seconds" => 0,
+                   "labels" => { "team" => "web" }, "budget_micros" => 5, "outbound" => "off" }, fake.seen[0].json)
+    assert_equal "k", fake.seen[0].key
+    assert_equal ["POST /v2/sandboxes"] + (["GET /v2/runs/r1?wait_seconds=20"] * 2), fake.lines
+    assert_equal [0, 0, 0.25], fake.seen.map { _1.at - 1000 }
+  end
 
-  def sent(req) = [req.method, req.path]
+  def test_a_sandbox_that_does_not_start_is_deleted
+    answers = lambda do |read, delete = sandbox("deleted")|
+      ->(r) { { "GET" => read, "DELETE" => delete }.fetch(r.method, sandbox("queued")) }
+    end
+    client, fake = serve(&answers[sandbox("queued")])
+    error = assert_raises(Heaven::SandboxTimeout) { client.sandboxes.with_sandbox(timeout: 3) { flunk "it never ran" } }
+    assert_match(/so it was deleted/, error.message)
+    assert_equal "DELETE /v2/sandboxes/s", fake.lines.last
 
-  def test_reconnect_timeout_and_cancel
-    with_fake([[202, QUEUED], [200, QUEUED], [200, CANCELLED],
-               [403, { error: "wrong project", code: "forbidden" }], [200, CLOSED]]) do |fake|
-      api = client(fake).sandboxes
-      error = assert_raises(Heaven::SandboxTimeout) { api.create("demo", timeout: 0, nested: true, template: "a" * 64, template_digest: "b" * 64) }
-      first = fake.seen.first
-      assert_equal %w[POST /v1/sandboxes], sent(first)
-      assert_equal({ "name" => "demo", "nested" => true, "template" => "a" * 64, "template_digest" => "b" * 64 }, first.json)
-      assert first.headers["idempotency-key"]
-      assert_equal "Bearer #{KEY}", first.headers["authorization"]
-      box = api.ticket(error.handle.ticket)
-      assert_equal %w[GET /v1/sandbox-tickets/t], sent(fake.seen[1])
-      assert_equal "cancelled", box.cancel.status["outcome"]
-      assert_equal %w[POST /v1/sandbox-tickets/t/cancel], sent(fake.seen[2])
-      assert_equal({}, fake.seen[2].json)
-      assert fake.seen[2].headers["idempotency-key"]
-      assert_raises(Heaven::DeniedError) { api.connect("other") }
-      assert_equal %w[GET /v1/sandboxes/other], sent(fake.seen[3])
-      failed = assert_raises(Heaven::SandboxFailed) { api.create }
-      assert_equal ["t", "destroyed"], [failed.operation_id, failed.handle.status["outcome"]]
+    client, fake = serve(&answers[refusal(403, "permission_missing")])
+    assert_fails(code: "permission_missing", run: "r") { client.sandboxes.create }
+    assert_equal "DELETE /v2/sandboxes/s", fake.lines.last
+
+    # The caller stops the thread, as Timeout.timeout does.
+    arrived = Queue.new
+    client, fake = serve do |r|
+      arrived.push(true) && sleep if r.method == "GET"
+      sandbox(r.method == "DELETE" ? "deleted" : "queued")
+    end
+    thread = Thread.new { client.sandboxes.create }
+    arrived.pop
+    thread.raise(Timeout::Error, "stopped")
+    thread.report_on_exception = false
+    assert_raises(Timeout::Error) { thread.join }
+    assert_equal "DELETE /v2/sandboxes/s", fake.lines.last
+
+    client, = serve(&answers[sandbox("queued"), refusal(403, "permission_missing")])
+    error = assert_fails(code: "cleanup_failed", run: "r") { client.sandboxes.create(timeout: 1) }
+    assert_match(/\ASandbox s did not start, and deleting it failed/, error.message)
+  end
+
+  def test_create_deletes_nothing_that_can_hold_work_or_is_already_gone
+    # A repeated request answers what became of the first one.
+    client, fake = serve(sandbox("stopped", reason: { code: "idle", message: "Nothing used it." }))
+    error = assert_fails(Heaven::SandboxFailed, state: "stopped") { client.sandboxes.create(idempotency_key: "k") }
+    assert_equal "Sandbox s is stopped, not running. Nothing used it.", error.message
+    assert_equal 1, fake.seen.size
+
+    client, fake = serve(sandbox("queued"), sandbox("failed"))
+    assert_fails(Heaven::SandboxFailed, state: "failed") { client.sandboxes.create }
+    assert_equal 2, fake.seen.size
+
+    client, fake = serve(sandbox("queued"))
+    assert_equal "queued", client.sandboxes.create(wait: false).state
+    assert_equal 1, fake.seen.size
+  end
+
+  def test_with_sandbox_deletes_the_sandbox_when_the_block_raises
+    client, fake = serve(sandbox("running"), sandbox("deleted"))
+    assert_raises(ArgumentError) { client.sandboxes.with_sandbox { raise ArgumentError, "block" } }
+    assert_equal ["POST /v2/sandboxes", "DELETE /v2/sandboxes/s?wait_seconds=20"], fake.lines
+  end
+
+  def test_each_change_ends_in_its_own_state_or_says_why_not
+    { "start" => ["running", ->(box) { box.start(stop_after_seconds: 60, discard_memory: true) },
+                   { "stop_after_seconds" => 60, "discard_memory" => true }],
+      "stop" => ["stopped", ->(box) { box.stop }, {}],
+      "pause" => ["paused", ->(box) { box.pause }, {}],
+      "resume" => ["running", ->(box) { box.resume }, {}],
+      "fork" => ["running", ->(box) { box.fork("copy") }, { "name" => "copy", "source_run" => "r" }] }.each do |action, (goal, change, body)|
+      client, fake = serve(sandbox("stopped"), sandbox(goal),
+                           sandbox("failed", reason: { code: "start_failed", message: "Heaven could not start it." }))
+      box = client.sandboxes.get("s")
+      assert_equal goal, change[box].state
+      assert_equal ["POST /v2/sandboxes/s/#{action}", body], [fake.lines[1], fake.seen[1].json]
+      error = assert_fails(Heaven::SandboxFailed, code: "sandbox_failed", state: "failed") { change[box] }
+      assert_equal "Sandbox s is failed, not #{goal}. Heaven could not start it.", error.message
+      assert_equal "start_failed", error.handle.reason.code
+    end
+    client, = serve(sandbox("failed"), sandbox("failed"))
+    assert_equal "failed", client.sandboxes.get("s").delete.state
+  end
+
+  def test_a_wait_that_timed_out_goes_on_from_its_handle
+    client, fake = serve(sandbox("running"), sandbox("stopping"), sandbox("stopped"))
+    error = assert_raises(Heaven::SandboxTimeout) { client.sandboxes.get("s").stop(timeout: 0) }
+    assert_equal "stopped", error.handle.wait.state
+    assert_equal ["POST /v2/sandboxes/s/stop", "GET /v2/runs/r?wait_seconds=20"], fake.lines.drop(1)
+  end
+
+  def test_exec_waits_as_long_as_the_command_runs_without_running_it_twice
+    fake = nil
+    client, fake = serve do |r|
+      next sandbox("running") if r.path == "/v2/sandboxes/s"
+      next :drop if fake.seen.size == 2
+
+      TestClock.time += 20 # held for as long as it was asked to
+      fake.seen.size < 40 ? job("running") : job("finished", exit_code: 7, stdout: "out\n", stderr: "err\n")
+    end
+    result = client.sandboxes.get("s").exec("make", idempotency_key: "j")
+    assert_operator TestClock.now, :>, 1700, "it gave up early"
+    assert_equal ["j", 7, "out\n", "err\n"], [result.id, result.exit_code, result.stdout, result.stderr]
+    assert_equal [["POST /v2/sandboxes/s/exec", { "command" => "make", "wait_seconds" => 20 }, "j"]] * 2,
+                 (fake.seen[1..2].map { [_1.line, _1.json, _1.key] })
+    assert_equal ["GET /v2/sandboxes/s/jobs/j?wait_seconds=20"], fake.lines.drop(3).uniq
+  end
+
+  def test_a_time_limit_ends_only_the_wait
+    client, fake = serve { |r| r.path == "/v2/sandboxes/s" ? sandbox("running") : job("running") }
+    box = client.sandboxes.get("s")
+    error = assert_raises(Heaven::SandboxTimeout) { box.exec("sleep 9", timeout: 3.5) }
+    assert_equal "running", error.handle.state
+    assert_in_delta 1003.5, TestClock.now
+    assert_equal 2, fake.seen[1].json["wait_seconds"]
+    fake.seen.drop(1).each_cons(2) do |before, r|
+      assert_operator r.at - before.at, :>=, 0.25, "polled too fast"
+      hold = r.query["wait_seconds"].to_i
+      assert hold.zero? || hold + 1 <= 1003.5 - r.at
+      assert_equal "GET", r.method
     end
   end
 
-  def test_cancel_ends_a_detached_create
-    with_fake([[202, QUEUED], [200, CANCELLED], [200, CANCELLED]]) do |fake|
-      accepted = client(fake).sandboxes.create("demo", wait: false)
-      assert accepted.pending
-      assert_equal "cancelled", accepted.cancel(request_id: "c-1").status["outcome"]
-      cancel = fake.seen[1]
-      assert_equal ["POST", "/v1/sandbox-tickets/t/cancel", {}, "c-1"],
-                   [cancel.method, cancel.path, cancel.json, cancel.headers["idempotency-key"]]
-      failed = assert_raises(Heaven::SandboxFailed) { accepted.wait }
-      assert_equal ["t", "cancelled"], [failed.operation_id, failed.handle.status["outcome"]]
-      assert_equal %w[POST POST GET], fake.seen.map(&:method)
-    end
+  def test_a_command_without_a_result_says_so_and_keeps_its_id
+    client, = serve(sandbox("running"), job("unknown", reason: { code: "result_lost", message: "Heaven lost the result of this command." }),
+                    job("running"), refusal(403, "permission_missing"))
+    box = client.sandboxes.get("s")
+    error = assert_fails(Heaven::SandboxFailed, code: "job_failed", job: "j", state: "unknown") { box.exec("make") }
+    assert_equal "Command j has no exit code. Heaven lost the result of this command.", error.message
+    assert_fails(code: "permission_missing", job: "j") { box.exec("make") }
   end
 
-  def test_concurrent_execution_files_logs_previews_and_cleanup
-    with_fake([[202, QUEUED], [200, RUNNING], [200, FakeHeaven::DROP], [202, { job: "j", pending: true }],
-               [200, { job: "j", exit_code: 7, output: "b2sK" }], [200, { output: "/w==", next: 2 }],
-               [200, { bytes: 1 }], [200, "\xff".b], [200, { name: "demo", revision: 1 }],
-               [200, { withdrawn: true }], [202, CLOSED]]) do |fake|
-      assert_raises(ArgumentError) do
-        client(fake).sandboxes.with_sandbox do |box|
-          job = Thread.new { box.exec("cmd", wait: false, request_id: "j") }.value
-          result = box.result(job.job)
-          assert_equal "ok\n", result.text
-          assert_equal 7, result.exit_code
-          assert_equal "\xff".b, box.logs(job.job, offset: 1)["output"]
-          assert_equal 1, box.write_file("/a b", "\xff".b)
-          assert_equal "\xff".b, box.read_file("/a b")
-          preview = box.preview(3000)
-          assert box.withdraw(preview["name"], preview["revision"])
-          raise ArgumentError, "callback"
-        end
+  def test_output_that_is_not_text_keeps_its_bytes_and_a_stream_goes_on
+    client, fake = serve(sandbox("running"), job("running"), job("running", encoding: "base64", stdout: "/w==", next: "3.0"),
+                         job("running", next: "3.0"), job("finished", stdout: "a", stderr: "é", next: "4.2"),
+                         job("finished", stdout: "b", next: "5.2"), job("finished", next: "5.2"))
+    chunks = client.sandboxes.get("s").exec("cmd", wait: false).stream(after: "2.0").to_a
+    # A finished command can have more output than one answer holds.
+    assert_equal ["\xFF".b, "a", "b"], chunks.map(&:stdout_raw)
+    assert_equal ["", "é", ""], chunks.map(&:stderr)
+    assert_equal %w[2.0 3.0 3.0 4.2 5.2].map { "GET /v2/sandboxes/s/jobs/j/logs?after=#{_1}" }, fake.lines.drop(2)
+  end
+
+  def test_update_sends_only_what_changes
+    client, fake = serve(sandbox("running"), sandbox("running", idle_timeout_seconds: 0))
+    box = client.sandboxes.get("s").update(idle_timeout_seconds: 0)
+    assert_equal 0, box.status["idle_timeout_seconds"]
+    assert_equal ["PATCH /v2/sandboxes/s", { "idle_timeout_seconds" => 0 }], [fake.lines[1], fake.seen[1].json]
+  end
+
+  def test_list_reads_every_page_and_passes_the_filters_on
+    client, fake = serve([200, { sandboxes: [sandbox("running", sandbox: "a")[1]], next_cursor: "more" }],
+                         [200, { sandboxes: [sandbox("paused", sandbox: "b")[1]], next_cursor: nil }])
+    boxes = client.sandboxes.list(state: %w[running paused], labels: { team: "web", env: "test" })
+    assert_equal [%w[a running], %w[b paused]], (boxes.map { [_1.id, _1.state] })
+    filters = { "state" => "running,paused", "limit" => "200", "label" => "team:web,env:test" }
+    assert_equal [filters, filters.merge("cursor" => "more")], fake.seen.map(&:query)
+  end
+
+  def test_a_snapshot_waits_for_the_stop_and_for_the_copy
+    uploads = 9
+    client, fake = serve do |r|
+      next sandbox("stopped") if r.path == "/v2/runs/r"
+      next sandbox(r.method == "GET" ? "running" : "stopping") unless r.path.end_with?("/snapshots")
+
+      (uploads -= 1) >= 0 ? refusal(409, "snapshot_uploading", retry_after_seconds: 1) : [200, { snapshot: "base", state: "ready" }]
+    end
+    stopping = client.sandboxes.get("s").stop(wait: false)
+    assert_equal "ready", stopping.snapshot("base", idempotency_key: "pin")["state"]
+    assert_equal [[{ "snapshot" => "base", "source_run" => "r" }, "pin"]], (fake.seen.drop(3).map { [_1.json, _1.key] }).uniq
+    uploads = 1000
+    assert_raises(Heaven::SandboxTimeout) { stopping.snapshot("slow", timeout: 20) }
+  end
+
+  def test_files_transfers_and_previews_keep_their_bytes_and_fields
+    client, fake = serve(sandbox("running"), [200, { bytes: 1 }], [200, "\0hi"], [200, { run: "r", size: 2, offset: 2, data: "/wA=" }],
+                         [200, { name: "p", revision: 1 }], [200, { withdrawn: true }])
+    box = client.sandboxes.get("s")
+    path = "/a b&path=/etc?x#y"
+    assert_equal 1, box.write_file(path, "\xFF")
+    assert_equal ["\xFF".b, { "path" => path }, "application/octet-stream"],
+                 [fake.seen[1].body, fake.seen[1].query, fake.seen[1].headers["content-type"]]
+    assert_equal "\0hi", box.read_file(path)
+    step = { "id" => "t", "direction" => "download", "step" => "chunk", "path" => "/work/a" }
+    assert_equal "\xFF\0".b, box.transfer(step, run: "r", data: "\1")["data"]
+    assert_equal({ "transfer" => step, "run" => "r", "data" => "AQ==" }, fake.seen[3].json)
+    preview = box.preview(3000, visibility: "link", expires_in_seconds: 60)
+    assert_equal({ "port" => 3000, "visibility" => "link", "expires_in_seconds" => 60 }, fake.seen[4].json)
+    assert box.withdraw(preview["name"], preview["revision"])
+    assert_equal "POST /v2/sandboxes/s/previews/withdraw", fake.lines[5]
+  end
+
+  def test_a_name_that_could_change_the_address_is_refused_before_anything_is_sent
+    client, fake = serve(sandbox("running"))
+    api = client.sandboxes
+    box = api.get("s")
+    ["", "../x", "a/b", "..", "https://evil.example", "a?b", "a#b", "a%2fb", "é", "x" * 65, "a\n"].each do |bad|
+      [-> { api.get(bad) }, -> { api.get_run(bad) }, -> { api.delete_snapshot(bad) }, -> { box.result(bad) },
+       -> { box.logs(bad) }, -> { box.exec("true", idempotency_key: bad) }].each do |call|
+        assert_raises(ArgumentError, bad, &call)
       end
-      exec = fake.seen[2]
-      assert_equal %w[POST /v1/sandboxes/s/exec], sent(exec)
-      assert_equal({ "command" => "cmd", "job" => "j" }, exec.json)
-      assert_equal %w[j j], fake.seen[2..3].map { _1.headers["idempotency-key"] }
-      assert_equal sent(exec) + [exec.json], sent(fake.seen[3]) + [fake.seen[3].json]
-      assert_equal %w[GET /v1/sandboxes/s/jobs/j], sent(fake.seen[4])
-      assert_equal %w[GET /v1/sandboxes/s/jobs/j/logs], sent(fake.seen[5])
-      assert_equal ["1"], fake.seen[5].query["offset"]
-      upload = fake.seen[6]
-      assert_equal ["POST", "/v1/sandboxes/s/files", ["/a b"], "application/octet-stream", "\xff".b],
-                   [upload.method, upload.path, upload.query["path"], upload.headers["content-type"], upload.body]
-      assert_equal ["GET", "/v1/sandboxes/s/files", ["/a b"]], sent(fake.seen[7]) + [fake.seen[7].query["path"]]
-      assert_equal ["/v1/sandboxes/s/previews", { "port" => 3000, "visibility" => "private" }],
-                   [fake.seen[8].path, fake.seen[8].json]
-      assert_equal ["/v1/sandboxes/s/previews/withdraw", { "name" => "demo", "revision" => 1 }],
-                   [fake.seen[9].path, fake.seen[9].json]
-      cleanup = fake.seen.last
-      assert_equal ["DELETE", "/v1/sandboxes/s", ""], sent(cleanup) + [cleanup.body]
-      refute cleanup.headers.key?("content-type")
-      assert cleanup.headers["idempotency-key"]
     end
-  end
-
-  def test_binary_transfer_uses_strict_base64
-    with_fake([[200, RUNNING], [200, { data: "/wA=" }], [200, { data: "invalid!" }]]) do |fake|
-      box = client(fake).sandboxes.connect("s")
-      bytes = "\xff\x00".b
-      assert_equal bytes, box.transfer("chunk", data: bytes)["data"]
-      assert_equal "/wA=", fake.seen[1].json["data"]
-      assert_raises(ArgumentError) { box.transfer("chunk") }
-    end
-  end
-
-  def test_project_wallet_storage_and_automatic_job_id
-    storage = { storage: { save: "save", quote: "price", maximum: 20 } }
-    with_fake([[200, { selected: "p" }], [200, { available: 5 }], [200, RUNNING], [200, storage], [200, storage],
-               [200, storage], [200, FakeHeaven::DROP], [202, { job: "j", pending: true }]]) do |fake|
-      api = client(fake).sandboxes
-      assert_equal "p", api.project["selected"]
-      assert_equal 5, api.wallet["available"]
-      box = api.connect("s")
-      assert_equal "save", box.storage(save: "save")["storage"]["save"]
-      price = box.quote(90)["storage"]
-      assert_equal 20, price["maximum"]
-      box.extend_storage(price["quote"], request_id: "extend-1")
-      box.exec("true", wait: false)
-      assert_equal %w[/v1/project/ /v1/project/wallet /v1/sandboxes/s /v1/sandboxes/s/storage
-                      /v1/sandboxes/s/storage/quote /v1/sandboxes/s/storage/extend], fake.seen[0..5].map(&:path)
-      assert_equal ["save"], fake.seen[3].query["save"]
-      assert_equal({ "seconds" => 90 }, fake.seen[4].json)
-      assert_equal({ "quote" => "price" }, fake.seen[5].json)
-      assert_equal "extend-1", fake.seen[5].headers["idempotency-key"]
-      assert_equal fake.seen[6].json, fake.seen[7].json
-      fake.seen[6..].each { |r| assert_equal r.headers["idempotency-key"], r.json["job"] }
-    end
-  end
-
-  def test_poll_errors_keep_accepted_ids_and_list_exposes_creation_time
-    denied = [403, { error: "cannot poll", code: "forbidden" }]
-    created = "2026-12-13T10:01:00Z"
-    with_fake([[202, QUEUED], denied, [200, RUNNING], [202, { job: "j", pending: true }], denied,
-               [200, { job: "j", exit_code: 7 }], [200, { sandboxes: [RUNNING.merge(created_at: created)] }]]) do |fake|
-      api = client(fake).sandboxes
-      start = assert_raises(Heaven::DeniedError) { api.create }
-      assert_equal "t", start.operation_id
-      assert_equal 403, start.status
-      box = api.ticket(start.operation_id)
-      assert_nil box.created_at
-      command = assert_raises(Heaven::DeniedError) { box.exec("cmd") }
-      assert_equal "j", command.operation_id
-      assert_equal 7, box.result(command.operation_id).exit_code
-      assert_equal created, api.list.first.created_at
-      assert_equal [%w[POST /v1/sandboxes], %w[GET /v1/sandbox-tickets/t], %w[GET /v1/sandbox-tickets/t],
-                    %w[POST /v1/sandboxes/s/exec], %w[GET /v1/sandboxes/s/jobs/j], %w[GET /v1/sandboxes/s/jobs/j],
-                    %w[GET /v1/sandboxes]], fake.seen.map { sent(_1) }
-    end
-  end
-
-  def test_named_disk_snapshot
-    saved = { snapshots: [{ snapshot: "base", phase: "ready" }] }
-    removed = { snapshots: [{ snapshot: "base", phase: "deleted" }] }
-    with_fake([[200, STOPPED], [200, saved], [200, saved], [200, RUNNING], [200, removed]]) do |fake|
-      api = client(fake).sandboxes
-      assert_equal "base", api.connect("s").snapshot("base").fetch("snapshot")
-      assert_equal "ready", api.snapshots.first.fetch("phase")
-      api.create(snapshot: "base")
-      assert_equal "deleted", api.delete_snapshot("base").fetch("phase")
-      assert_equal({ "snapshot" => "base", "source_ticket" => "t" }, fake.seen[1].json)
-      assert_equal({ "snapshot" => "base" }, fake.seen[3].json)
-      assert_equal %w[DELETE /v1/snapshots/base], sent(fake.seen.last)
-    end
-  end
-
-  def test_fork_pins_the_stopped_ticket
-    with_fake([[200, STOPPED], [200, RUNNING.merge(sandbox: "copy", ticket: "u")]]) do |fake|
-      source = client(fake).sandboxes.connect("s")
-      assert_equal "copy", source.fork(name: "child", request_id: "op").id
-      assert_equal "s", source.id
-      assert_equal %w[POST /v1/sandboxes/s/fork], sent(fake.seen.last)
-      assert_equal({ "name" => "child", "source_ticket" => "t" }, fake.seen.last.json)
-    end
-  end
-
-  def test_lifecycle_routes_bodies_and_persistence
-    parked = { sandbox: "s", phase: "suspended", persistence: "memory" }
-    with_fake([[200, parked], [202, STOPPED], [202, RUNNING], [202, SUSPENDED], [202, RUNNING],
-               [202, CLOSED], [202, CLOSED]]) do |fake|
-      box = client(fake).sandboxes.connect("s")
-      assert_equal %w[suspended memory], [box.phase, box.persistence]
-      assert_equal "files", box.stop.persistence
-      assert_equal "running", box.start(seconds: 120).phase
-      assert_equal "memory", box.suspend.persistence
-      assert_equal "running", box.resume(size: "small", seconds: 60).phase
-      assert_equal "destroyed", box.delete(request_id: "del-1").status["outcome"]
-      assert_equal "destroyed", box.destroy.status["outcome"]
-      changes = fake.seen[1..]
-      assert_equal [%w[POST /v1/sandboxes/s/stop], %w[POST /v1/sandboxes/s/start], %w[POST /v1/sandboxes/s/suspend],
-                    %w[POST /v1/sandboxes/s/resume], %w[DELETE /v1/sandboxes/s], %w[DELETE /v1/sandboxes/s]],
-                   changes.map { sent(_1) }
-      assert_equal [{}, { "seconds" => 120 }, {}, { "size" => "small", "seconds" => 60 }, nil, nil],
-                   changes.map(&:json)
-      assert_equal "del-1", changes[4].headers["idempotency-key"]
-      assert_equal 6, changes.map { _1.headers["idempotency-key"] }.compact.uniq.size
-    end
-  end
-
-  def test_lost_answers_repeat_the_same_change_and_waits_only_read
-    with_fake([[200, RUNNING], [200, FakeHeaven::DROP], [202, QUEUED], [200, SUSPENDED],
-               [200, FakeHeaven::DROP], [202, CLOSED]]) do |fake|
-      box = client(fake).sandboxes.connect("s")
-      assert_equal "memory", box.suspend(request_id: "sus-1").persistence
-      box.delete(request_id: "del-1")
-      shape = ->(req) { sent(req) + [req.headers["idempotency-key"], req.body] }
-      assert_equal [["POST", "/v1/sandboxes/s/suspend", "sus-1", "{}"]] * 2, fake.seen[1..2].map(&shape)
-      assert_equal %w[GET /v1/sandbox-tickets/t], sent(fake.seen[3])
-      assert_equal [["DELETE", "/v1/sandboxes/s", "del-1", ""]] * 2, fake.seen[4..5].map(&shape)
-      assert_equal 6, fake.seen.size
-    end
-  end
-
-  def test_stop_and_suspend_fail_without_their_persistence
-    with_fake([[200, RUNNING], [202, QUEUED], [200, SUSPENDED], [202, SUSPENDED.except(:persistence)],
-               [202, STOPPED]]) do |fake|
-      box = client(fake).sandboxes.connect("s")
-      stop = assert_raises(Heaven::SandboxFailed) { box.stop }
-      assert_equal ["sandbox_failed", "t", "t", "memory"],
-                   [stop.kind, stop.operation_id, stop.handle.ticket, stop.handle.persistence]
-      assert_includes stop.message, "persistence files"
-      assert_equal "suspended", stop.body["outcome"]
-      missing = assert_raises(Heaven::SandboxFailed) { box.suspend }
-      assert_nil missing.handle.persistence
-      assert_includes missing.message, "persistence missing"
-      on_disk = assert_raises(Heaven::SandboxFailed) { box.suspend }
-      assert_equal "files", on_disk.handle.persistence
-      assert_equal %w[GET POST GET POST POST], fake.seen.map(&:method)
-    end
-  end
-
-  def test_start_and_delete_require_their_end_and_refusals_raise_as_before
-    conflict = [409, { error: "sandbox is running", code: "conflict" }]
-    with_fake([[200, RUNNING], [202, CANCELLED], [202, STOPPED], conflict]) do |fake|
-      box = client(fake).sandboxes.connect("s")
-      start = assert_raises(Heaven::SandboxFailed) { box.start }
-      assert_includes start.message, "phase closed"
-      deleted = assert_raises(Heaven::SandboxFailed) { box.delete }
-      assert_equal "suspended", deleted.handle.status["outcome"]
-      refused = assert_raises(Heaven::ConflictError) { box.stop }
-      assert_equal 409, refused.status
-      assert_equal 4, fake.seen.size
-    end
-  end
-
-  def test_detached_changes_and_timeouts_keep_their_expected_end
-    with_fake([[200, RUNNING], [202, QUEUED], [200, STOPPED], [202, QUEUED], [200, QUEUED], [200, STOPPED],
-               [202, QUEUED], [202, QUEUED]]) do |fake|
-      box = client(fake).sandboxes.connect("s")
-      handle = box.stop(wait: false)
-      assert handle.pending
-      assert_equal 2, fake.seen.size
-      assert_equal "files", handle.wait.persistence
-      late = assert_raises(Heaven::SandboxTimeout) { box.suspend(timeout: 0) }
-      failed = assert_raises(Heaven::SandboxFailed) { late.handle.wait }
-      assert_equal "files", failed.handle.persistence
-      assert box.start(wait: false).pending
-      assert box.delete(wait: false).pending
-      assert_equal %w[GET POST GET POST GET GET POST DELETE], fake.seen.map(&:method)
-    end
-  end
-
-  def test_path_segments_are_checked_before_sending
-    with_fake([[200, RUNNING]]) do |fake|
-      api = client(fake).sandboxes
-      ["", "../s", "a/b", "s?x=1", "s#f", "https://evil.example", "%2e%2e", "s\n", "a" * 65, "é", nil, 7].each do |bad|
-        assert_raises(ArgumentError, bad.inspect) { api.connect(bad) }
-        assert_raises(ArgumentError, bad.inspect) { api.ticket(bad) }
-      end
-      longest = "Ab_9-#{'x' * 59}"
-      box = api.connect(longest)
-      assert_equal "/v1/sandboxes/#{longest}", fake.seen.first.path
-      %w[../j j/logs].each do |bad|
-        assert_raises(ArgumentError) { box.result(bad) }
-        assert_raises(ArgumentError) { box.logs(bad) }
-      end
-      assert_raises(ArgumentError) { box.exec("true", request_id: "has.dot") }
-      stray = Heaven::Sandbox.new(api, { "sandbox" => "../x", "ticket" => "t/../u", "phase" => "running" })
-      assert_raises(ArgumentError) { stray.delete }
-      assert_raises(ArgumentError) { stray.stop }
-      assert_raises(ArgumentError) { stray.cancel }
-      assert_equal 1, fake.seen.size
-    end
+    assert_equal 1, fake.seen.size
   end
 end

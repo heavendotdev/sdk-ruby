@@ -2,119 +2,76 @@
 
 require "json"
 require "socket"
-require "stringio"
 require "uri"
-require "zlib"
 
-# A stand-in for Heaven's lobby on a loopback port, for tests and the
-# example. It records each request and answers from a script, one reply
-# per request in order, then from +default+ (a proc of the request).
-#
-# A reply is [status, body] or [status, body, headers]. +body+ is a JSON
-# value, a String sent as it is, DROP (close without answering, as a lost
-# answer looks to the client), [CUT, value] (headers, then half the
-# body) or [:sleep, seconds, reply] to answer late.
+# A stand-in for Heaven on a loopback port. It records each request and
+# answers with the block, or in order from +script+. A reply is [status, body],
+# or :drop to close the connection without an answer.
 class FakeHeaven
-  DROP = :drop
-  CUT = :cut
-
-  Seen = Struct.new(:method, :path, :query, :headers, :body) do
+  Seen = Struct.new(:method, :path, :query, :headers, :body, :at) do
     def json = body.empty? ? nil : JSON.parse(body)
+    def key = headers["idempotency-key"]
+    def line = "#{method} #{path}#{"?#{URI.encode_www_form(query)}" unless query.empty?}"
   end
 
-  attr_reader :seen, :script
-  attr_accessor :default
+  attr_reader :seen
 
-  def initialize(script = [], default: nil)
-    @script = script.dup
-    @default = default
+  def initialize(*script, &answer)
+    @answer = answer || ->(_) { script.shift || self.class.refusal(500, "not_scripted") }
     @seen = []
     @lock = Mutex.new
     @server = TCPServer.new("127.0.0.1", 0)
-    @threads = []
-    @thread = Thread.new { serve }
+    @thread = Thread.new do
+      loop { Thread.new(@server.accept) { handle(_1) } }
+    rescue IOError, Errno::EBADF
+      nil
+    end
   end
 
-  def self.open(script = [], **kw)
-    fake = new(script, **kw)
-    yield fake
-  ensure
-    fake&.close
+  def self.refusal(status, code, **more)
+    [status, { error: { code: code, message: "Refused with #{code}.", **more } }]
+  end
+
+  def self.sandbox(state, **more)
+    [200, { sandbox: "s", name: "web", state: state, reason: nil, run: "r", labels: {}, created_at: "2026-12-21T17:20:04Z", **more }]
+  end
+
+  def self.job(state, **more)
+    [200, { sandbox: "s", job: "j", state: state, reason: nil, exit_code: state == "finished" ? 0 : nil, stdout: "",
+            stderr: "", encoding: "utf-8", truncated: false, next: "0.0", **more }]
   end
 
   def url = "http://127.0.0.1:#{@server.addr[1]}"
 
+  def lines = seen.map(&:line)
+
   def close
     @server.close
     @thread.kill
-    @threads.each(&:kill)
-  end
-
-  def self.ok(data, headers = {}) = [200, { "version" => 1, "data" => data }, headers]
-
-  def self.refusal(status, headers = {}, **error)
-    headers = headers.merge("Retry-After" => error[:retry_after].to_s) if error.key?(:retry_after)
-    [status, { "version" => 1, "error" => error.transform_keys(&:to_s) }, headers]
   end
 
   private
 
-  def serve
-    loop do
-      sock = @server.accept
-      @threads << Thread.new(sock) { handle(_1) }
-    end
-  rescue IOError, Errno::EBADF
-    nil
-  end
-
   def handle(sock)
-    line = sock.gets or return
-    method, target, = line.split(" ", 3)
+    method, target, = sock.gets.split(" ", 3)
     headers = {}
     while (h = sock.gets) && h != "\r\n"
       k, v = h.split(":", 2)
-      headers[k.strip.downcase] = v.strip
+      headers[k.downcase] = v.strip
     end
-    body = sock.read(headers["content-length"].to_i) || ""
+    body = sock.read(headers["content-length"].to_i)
     uri = URI.parse(target)
-    query = {}
-    URI.decode_www_form(uri.query || "").each { |k, v| (query[k] ||= []) << v }
-    seen = Seen.new(method, uri.path, query, headers, body.b)
-    reply = @lock.synchronize do
-      @seen << seen
-      @script.empty? ? (@default ? @default.call(seen) : [500, "no reply scripted"]) : @script.shift
-    end
-    write(sock, seen, *reply)
+    now = defined?(Heaven::Clock) ? Heaven::Clock.now : 0
+    seen = Seen.new(method, uri.path, URI.decode_www_form(uri.query || "").to_h, headers, body.b, now)
+    @lock.synchronize { @seen << seen }
+    status, payload = @answer.call(seen)
+    return if status == :drop
+
+    raw = payload.is_a?(String) ? payload.b : JSON.generate(payload).b
+    sock.write("HTTP/1.1 #{status} X\r\nContent-Length: #{raw.bytesize}\r\nConnection: close\r\n\r\n", raw)
   rescue IOError, SystemCallError
     nil
   ensure
-    sock.close unless sock.closed?
-  end
-
-  def write(sock, seen, status, payload, headers = {})
-    if payload.is_a?(Array) && payload.first == :sleep
-      sleep payload[1]
-      return write(sock, seen, *payload[2])
-    end
-    return if payload == DROP
-
-    cut = payload.is_a?(Array) && payload.first == CUT
-    payload = payload[1] if cut
-    raw = payload.is_a?(String) ? payload.b : JSON.generate(payload).b
-    headers = { "Content-Type" => "application/json", "Heaven-Request-Id" => "req-from-fake" }.merge(headers)
-    if seen.headers["accept-encoding"].to_s.include?("gzip") && raw.bytesize > 1024
-      io = StringIO.new("".b)
-      gz = Zlib::GzipWriter.new(io)
-      gz.write(raw)
-      gz.close
-      raw = io.string
-      headers["Content-Encoding"] = "gzip"
-    end
-    out = +"HTTP/1.1 #{status} X\r\n"
-    headers.each { |k, v| out << "#{k}: #{v}\r\n" }
-    out << "Content-Length: #{raw.bytesize}\r\nConnection: close\r\n\r\n"
-    sock.write(out)
-    sock.write(cut ? raw[0, raw.bytesize / 2] : raw)
+    sock.close
   end
 end

@@ -6,8 +6,8 @@ Gem::Specification.new do |s|
   s.name = "heaven-sdk"
   s.version = Heaven::VERSION
   s.summary = "Fast, reliable, and cheap sandboxes for coding agents."
-  s.description = "Run commands in a Heaven Linux sandbox from Ruby, retrieve results by job ID " \
-                  "and suspend the sandbox to resume work later."
+  s.description = "Run commands in a Heaven Linux sandbox from Ruby, read results by job ID " \
+                  "and pause the sandbox to go on later."
   s.authors = ["Heaven"]
   s.email = "support@heaven.dev"
   s.license = "Apache-2.0"
