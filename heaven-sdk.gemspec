@@ -13,7 +13,7 @@ Gem::Specification.new do |s|
   s.license = "Apache-2.0"
   s.homepage = "https://heaven.dev"
   s.required_ruby_version = ">= 3.2"
-  s.files = Dir["lib/**/*.rb"] + %w[README.md LICENSE NOTICE heaven-sdk.gemspec examples/quickstart.rb]
+  s.files = Dir["lib/**/*.rb"] + %w[README.md LICENSE NOTICE heaven-sdk.gemspec examples/quickstart.rb examples/reconnect.rb]
   s.require_paths = ["lib"]
   s.metadata["documentation_uri"] = "https://heaven.dev/docs/sdks#ruby"
   s.metadata["source_code_uri"] = "https://github.com/heavendotdev/sdk-ruby"

@@ -25,7 +25,12 @@ class ClientTest < HeavenTest
       failures = 100
       fake.seen.clear
       assert_fails(idempotency_key: "mine") { client.sandboxes.create(idempotency_key: "mine") }
-      assert_equal 4, fake.seen.size, name
+      # A kept connection that closes without an answer is tried once more
+      # at once on a new one. That try does not count.
+      kept = reply == :drop ? 1 : 0
+      assert_equal 4 + kept, fake.seen.size, name
+      assert_equal 1, fake.seen.map(&:key).uniq.size
+      assert_equal fake.seen[0].at, fake.seen[kept].at
     end
   end
 

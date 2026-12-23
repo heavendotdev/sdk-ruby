@@ -2,6 +2,7 @@
 
 # Run only against an ephemeral project with test credit.
 require "heaven"
+require "tmpdir"
 
 api = Heaven::Client.new(base_url: ENV.fetch("HEAVEN_TEST_ORIGIN"), api_key: ENV.fetch("HEAVEN_API_KEY")).sandboxes
 project = api.project
@@ -9,13 +10,13 @@ raise "wrong project selected" unless project.fetch("selected") == project.fetch
 
 memory = ENV["HEAVEN_TEST_MEMORY_SIZE"]
 options = { size: memory, idempotency_key: "smoke-#{Heaven.new_idempotency_key}", stop_after_seconds: 60,
-            labels: { test: "smoke" }, wait: false }
+            labels: { test: "smoke" } }
 accepted = api.create(**options)
 begin
-  repeated = api.create(**options)
+  repeated = api.create(**options, wait: false)
   raise "create retry changed the target" unless repeated.id == accepted.id && repeated.run == accepted.run
 
-  accepted.wait
+  repeated.wait
   box = api.get_run(accepted.run)
   raise "the run did not reach running" unless box.state == "running" && box.id == accepted.id
   raise "the name led to another sandbox" unless api.get(box.name).id == box.id
@@ -42,7 +43,30 @@ begin
 
     timed = box.update(stop_after_seconds: 0).status
     raise "update changed the wrong time" if timed["idle_timeout_seconds"] != 600 || timed["stop_at"]
+
+    # A folder goes in, a command reads it and answers live, and the folder
+    # comes out.
+    Dir.mktmpdir do |local|
+      File.write(File.join(local, "in.txt"), "in\n")
+      raise "the folder did not arrive" unless box.upload(local, "smoke") == Heaven::SandboxCopy.new(1, [], [])
+
+      live = +""
+      made = box.exec('cat in.txt - > out.txt; printf %s "$WHO"; echo problem >&2; exit 3',
+                      cwd: "/work/smoke", env: { "WHO" => "smoke" }, stdin: "\xff\n".b, on_stdout: ->(text) { live << text })
+      unless [made.exit_code, made.stdout, made.stderr, live] == [3, "smoke", "problem\n", "smoke"]
+        raise "the command got something else than it was given"
+      end
+      raise "the folder did not come back" unless box.download("smoke", File.join(local, "back")).files == 2
+      raise "a file came back changed" unless File.binread(File.join(local, "back", "out.txt")) == "in\n\xff\n".b
+    end
+    raise "cancel left the command" unless box.exec("sleep 600", wait: false).cancel(force: true).state == "cancelled"
     raise "pause did not keep memory" unless box.pause.state == "paused"
+    begin
+      box.start
+      raise "a start lost the saved memory without being told to"
+    rescue Heaven::Error => e
+      raise "a start failed in another way: #{e.code}" unless e.code == "memory_saved"
+    end
     raise "resume did not run" unless box.resume(stop_after_seconds: 60).state == "running"
   end
 ensure

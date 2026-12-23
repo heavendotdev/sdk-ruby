@@ -108,7 +108,9 @@ class SandboxesTest < HeavenTest
     result = client.sandboxes.get("s").exec("make", idempotency_key: "j")
     assert_operator TestClock.now, :>, 1700, "it gave up early"
     assert_equal ["j", 7, "out\n", "err\n"], [result.id, result.exit_code, result.stdout, result.stderr]
-    assert_equal [["POST /v2/sandboxes/s/exec", { "command" => "make", "wait_seconds" => 20 }, "j"]] * 2,
+    # The first request waits only briefly for the end. Later reads go by
+    # the job ID, so a lost answer cannot start the command again.
+    assert_equal [["POST /v2/sandboxes/s/exec", { "command" => "make", "wait_seconds" => 1 }, "j"]] * 2,
                  (fake.seen[1..2].map { [_1.line, _1.json, _1.key] })
     assert_equal ["GET /v2/sandboxes/s/jobs/j?wait_seconds=20"], fake.lines.drop(3).uniq
   end
@@ -119,7 +121,7 @@ class SandboxesTest < HeavenTest
     error = assert_raises(Heaven::SandboxTimeout) { box.exec("sleep 9", timeout: 3.5) }
     assert_equal "running", error.handle.state
     assert_in_delta 1003.5, TestClock.now
-    assert_equal 2, fake.seen[1].json["wait_seconds"]
+    assert_equal 1, fake.seen[1].json["wait_seconds"]
     fake.seen.drop(1).each_cons(2) do |before, r|
       assert_operator r.at - before.at, :>=, 0.25, "polled too fast"
       hold = r.query["wait_seconds"].to_i
@@ -145,7 +147,7 @@ class SandboxesTest < HeavenTest
     # A finished command can have more output than one answer holds.
     assert_equal ["\xFF".b, "a", "b"], chunks.map(&:stdout_raw)
     assert_equal ["", "é", ""], chunks.map(&:stderr)
-    assert_equal %w[2.0 3.0 3.0 4.2 5.2].map { "GET /v2/sandboxes/s/jobs/j/logs?after=#{_1}" }, fake.lines.drop(2)
+    assert_equal %w[2.0 3.0 3.0 4.2 5.2].map { "GET /v2/sandboxes/s/jobs/j/logs?after=#{_1}&wait_seconds=20" }, fake.lines.drop(2)
   end
 
   def test_update_sends_only_what_changes
@@ -181,7 +183,8 @@ class SandboxesTest < HeavenTest
 
   def test_files_transfers_and_previews_keep_their_bytes_and_fields
     client, fake = serve(sandbox("running"), [200, { bytes: 1 }], [200, "\0hi"], [200, { run: "r", size: 2, offset: 2, data: "/wA=" }],
-                         [200, { name: "p", revision: 1 }], [200, { withdrawn: true }])
+                         [200, { name: "p", port: 3000, visibility: "link", revision: 1, active: true, pending: false }],
+                         [200, { withdrawn: true, pending: false }])
     box = client.sandboxes.get("s")
     path = "/a b&path=/etc?x#y"
     assert_equal 1, box.write_file(path, "\xFF")
@@ -195,6 +198,119 @@ class SandboxesTest < HeavenTest
     assert_equal({ "port" => 3000, "visibility" => "link", "expires_in_seconds" => 60 }, fake.seen[4].json)
     assert box.withdraw(preview["name"], preview["revision"])
     assert_equal "POST /v2/sandboxes/s/previews/withdraw", fake.lines[5]
+  end
+
+  def test_a_preview_of_an_older_heaven_without_origin_gets_it_from_its_url
+    old = { "name" => "p", "port" => 3000, "revision" => 1, "active" => true, "pending" => false }
+    app = "https://p-3000.example.test"
+    { { "visibility" => "public", "url" => "#{app}/" } => app,
+      { "visibility" => "link", "url" => "#{app}/?ticket=t" } => app,
+      { "visibility" => "private", "url" => "https://heaven.example.test/open?host=p-3000.example.test&x=1" } => app,
+      { "visibility" => "private", "url" => "https://heaven.example.test/open" } => nil,
+      { "visibility" => "public" } => nil, # not ready yet
+      { "visibility" => "public", "url" => "https://other.example.test/", "origin" => app } => app }.each do |more, origin|
+      answer = old.merge(more)
+      client, = serve(sandbox("running"), [200, answer], [200, { previews: [answer], pending: false }])
+      box = client.sandboxes.get("s")
+      expected = answer.merge({ "origin" => origin }.compact)
+      assert_equal [expected, [expected]], [box.preview(3000), box.previews], more.inspect
+    end
+  end
+
+  # How a program can come by a sandbox that another one is just creating.
+  LOOKUPS = {
+    "list" => [->(api) { api.list(state: "queued").first }, ->(answer) { [200, { sandboxes: [answer[1]], next_cursor: nil }] }],
+    "its name" => [->(api) { api.get("web") }, ->(answer) { answer }],
+    "its ID" => [->(api) { api.get("s") }, ->(answer) { answer }],
+    "get_or_create" => [->(api) { api.get_or_create("web").first }, ->(answer) { answer }]
+  }.freeze
+
+  # The sandbox of a lookup that has no run yet, and what is asked after it.
+  def without_a_run(name, *answers)
+    look, wrap = LOOKUPS.fetch(name)
+    client, fake = serve(wrap[sandbox("queued", run: nil)], *answers)
+    box = look[client.sandboxes]
+    assert_equal ["s", "queued", nil], [box.id, box.state, box.run], name
+    fake.seen.clear
+    [box, fake]
+  end
+
+  def test_a_sandbox_without_a_run_is_read_by_its_id_until_it_has_one
+    LOOKUPS.each_key do |name|
+      box, fake = without_a_run(name, sandbox("queued", run: nil), sandbox("starting", run: "r1"), sandbox("starting", run: "r1"),
+                                sandbox("running", run: "r1"))
+      done = box.wait(timeout: 60)
+      assert_equal %w[s running r1], [done.id, done.state, done.run], name
+      # Its name can go to another sandbox, and its run stays the first one.
+      assert_equal (["GET /v2/sandboxes/s?wait_seconds=20"] * 2) + (["GET /v2/runs/r1?wait_seconds=20"] * 2), fake.lines, name
+      assert_equal [0, 0.25, 0.5, 0.75], fake.seen.map { _1.at - 1000 }, name
+      TestClock.time = 1000.0
+    end
+
+    # It can end before it has one.
+    box, = without_a_run("list", sandbox("deleted", run: nil))
+    assert_equal ["deleted", nil], box.wait.then { [_1.state, _1.run] }
+  end
+
+  def test_a_wait_without_a_run_ends_as_any_other_and_changes_nothing
+    box, fake = without_a_run("list", *[sandbox("queued", run: nil)] * 13, sandbox("running", run: "r1"))
+    error = assert_raises(Heaven::SandboxTimeout) { box.wait(timeout: 3) }
+    assert_equal ["s", "queued", nil, 3.0], [error.handle.id, error.handle.state, error.handle.run, TestClock.now - 1000]
+    refute_match(/deleted/, error.message)
+    assert_equal ["/v2/sandboxes/s", "GET"], [fake.seen.map(&:path).uniq, fake.seen.map(&:method).uniq].flatten
+    assert_equal %w[2 1], fake.seen.filter_map { _1.query["wait_seconds"] }.uniq
+    assert_equal "running", error.handle.wait.state
+
+    [refusal(403, "permission_missing", permission: "status"), refusal(404, "not_found")].each do |refused|
+      box, fake = without_a_run("its name", refused)
+      assert_fails(code: refused[1][:error][:code], status: refused[0], run: nil, outcome_unknown?: false) { box.wait }
+      assert_equal ["GET /v2/sandboxes/s?wait_seconds=20"], fake.lines
+    end
+
+    # The caller stops the thread, as Timeout.timeout does.
+    arrived = Queue.new
+    client, fake = serve do |r|
+      arrived.push(true) && sleep if r.query["wait_seconds"]
+      sandbox("queued", run: nil)
+    end
+    box = client.sandboxes.get("web")
+    thread = Thread.new { box.wait }
+    thread.report_on_exception = false
+    arrived.pop
+    thread.raise(Timeout::Error, "stopped")
+    assert_raises(Timeout::Error) { thread.join }
+    assert_equal ["GET /v2/sandboxes/web", "GET /v2/sandboxes/s?wait_seconds=20"], fake.lines
+  end
+
+  # The answer that makes a sandbox names its run. One that does not is no
+  # success to wait for.
+  def test_a_create_or_fork_without_a_run_is_not_waited_for
+    lost = sandbox("queued", sandbox: "new", run: nil)
+    message = "Heaven's answer does not say which run of sandbox new to wait for."
+    { "create" => ->(api, _, **o) { api.create("web", **o) }, "fork" => ->(_, box, **o) { box.fork("web", **o) },
+      "get_or_create" => ->(api, _, **o) { api.get_or_create("web", **o) } }.each do |name, call|
+      [{ idempotency_key: "k" }, {}].each do |options|
+        client, fake = serve do |r|
+          next refusal(404, "not_found") if r.line == "GET /v2/sandboxes/web"
+          next sandbox("stopped") if r.line == "GET /v2/sandboxes/s"
+
+          r.method == "POST" ? lost : sandbox(r.method == "DELETE" ? "deleted" : "running", sandbox: "new")
+        end
+        box = client.sandboxes.get("s")
+        fake.seen.clear
+        error = assert_fails(code: "no_answer", outcome_unknown?: true) { call.call(client.sandboxes, box, **options) }
+        assert error.message.start_with?(message), error.message
+        assert_equal "new", error.handle.id, name
+        # The key finds what was made, also one that the SDK chose. Until then nothing is deleted.
+        post, *more = fake.seen.reject { _1.method == "GET" }
+        assert_equal [post.headers["idempotency-key"], []], [error.idempotency_key, more.map(&:line)], "#{name} #{options}"
+        assert_equal "k", error.idempotency_key if options.any?
+        assert_includes error.message, "with idempotency key #{error.idempotency_key} to find out"
+
+        # Without a wait, its ID is all it takes.
+        call.call(client.sandboxes, box, wait: false, **options)
+      end
+    end
   end
 
   def test_a_name_that_could_change_the_address_is_refused_before_anything_is_sent
