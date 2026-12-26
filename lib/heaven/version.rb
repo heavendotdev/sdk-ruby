@@ -1,5 +1,5 @@
 # frozen_string_literal: true
 
 module Heaven
-  VERSION = "0.11.1"
+  VERSION = "0.11.2"
 end

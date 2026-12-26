@@ -530,6 +530,10 @@ module Heaven
         # after something is made in a folder, its path must still lead to
         # that same folder.
         @known = {}
+        # The names that were written, by what they have in common, and the
+        # names that were left out.
+        @written = {}
+        @left = {}
         @files = 0
         @skipped = []
       end
@@ -550,6 +554,8 @@ module Heaven
             @root = entry.folder? ? real : File.dirname(real)
             @known["."] = identity(".")
             file(File.basename(real), entry, content) if entry.file?
+          elsif @left[Folder.parent(name)] || (!entry.link? && taken?(name) && !(entry.folder? && identity(name)))
+            leave(name) # but two folders become one
           elsif entry.folder?
             folder(name)
             folders << [name, entry]
@@ -560,7 +566,7 @@ module Heaven
           end
         end
         # Links come last, so nothing in the stream is ever written through one.
-        links.each { |name, entry| link(name, entry.linkname) }
+        links.each { |name, entry| taken?(name) ? leave(name) : link(name, entry.linkname) }
         # Folders get their own mode and time after everything inside them.
         folders.reverse_each do |name, entry|
           still(name)
@@ -577,6 +583,31 @@ module Heaven
         found = Folder.look(at(name))
         Folder.folder?(found) ? [found.dev, found.ino] : nil
       end
+
+      # Whether an earlier name of the stream has the place of this one. macOS
+      # and Windows give README and readme one place, and macOS both ways to
+      # write an accent. The disk decides about names that are alike.
+      def taken?(name)
+        alike = name.dup.force_encoding(Encoding::UTF_8).scrub.unicode_normalize(:nfd).downcase(:fold).unicode_normalize(:nfd)
+        earlier = (@written[alike] ||= [])
+        found = Folder.look(at(name)) unless earlier.empty?
+        return true if found && earlier.any? do |other|
+          there = Folder.look(at(other))
+          there && [there.dev, there.ino] == [found.dev, found.ino]
+        end
+
+        earlier << name
+        false
+      end
+
+      # Write nothing under this name. What is below a folder that is left goes
+      # with it and is not named.
+      def leave(name)
+        skip(name) unless @left[Folder.parent(name)]
+        @left[name] = true
+      end
+
+      def skip(name) = @skipped << name.dup.force_encoding(Encoding::UTF_8).scrub
 
       def still(name)
         raise Folder.refuse(at(name), MOVED) if @known[name].nil? || identity(name) != @known[name]
@@ -646,7 +677,7 @@ module Heaven
         rescue NotImplementedError, SystemCallError
           raise unless WINDOWS
 
-          @skipped << name.dup.force_encoding(Encoding::UTF_8).scrub
+          skip(name)
           raise NoLinks
         end
       rescue NoLinks

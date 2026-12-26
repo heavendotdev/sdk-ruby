@@ -9,7 +9,9 @@ module Heaven
 
   # What Sandbox#upload or Sandbox#download copied.
   # [files] the number of files and links.
-  # [skipped] sockets, pipes and devices, which cannot be copied.
+  # [skipped] sockets, pipes and devices, which cannot be copied, and after a
+  #           download names that this computer cannot tell from an earlier
+  #           one, such as readme after README.
   # [changed] files that a program wrote to during the copy. Check them.
   SandboxCopy = Data.define(:files, :skipped, :changed)
 

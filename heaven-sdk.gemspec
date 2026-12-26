@@ -5,7 +5,7 @@ require_relative "lib/heaven/version"
 Gem::Specification.new do |s|
   s.name = "heaven-sdk"
   s.version = Heaven::VERSION
-  s.summary = "Fast, reliable, and cheap sandboxes for coding agents."
+  s.summary = "Fast, cheap, and reliable sandboxes for coding agents."
   s.description = "Run commands in a Heaven Linux sandbox from Ruby, read results by job ID " \
                   "and pause the sandbox to go on later."
   s.authors = ["Heaven"]

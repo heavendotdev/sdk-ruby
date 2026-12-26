@@ -143,6 +143,39 @@ class FolderTest < HeavenTest
     assert_equal %w[source target], Dir.children(top).sort
   end
 
+  # The cases of contract.json that all SDKs share. The disk under the test
+  # says which result is right.
+  def test_names_that_meet_on_this_disk_leave_the_first_and_name_the_others
+    cases = JSON.parse(File.read(File.expand_path("contract.json", __dir__), encoding: "UTF-8")).fetch("folders")
+    refute_empty cases
+    cases.each do |c|
+      probe = scratch
+      target = scratch
+      File.write(File.join(probe, c["alike"][0]), "")
+      there = File.symlink?(File.join(probe, c["alike"][1])) || File.exist?(File.join(probe, c["alike"][1]))
+      want = c[there ? "together" : "apart"]
+      c["here"].each { |name, content| File.write(File.join(target, name), content) }
+      items = [TOP] + c["sent"].map do |name, content|
+        if content == "/" then [FOLDER, name, ""]
+        elsif content.start_with?("-> ") then [LINK, name, content.delete_prefix("-> ")]
+        else [FILE, name, content]
+        end
+      end
+      items.each { |item| item << { "path" => item[1] } unless item == TOP }
+      copied = holding(stream(items), items.count { _1.first != FOLDER }).download("app", target)
+      assert_equal Heaven::SandboxCopy.new(want["files"], want["skipped"], []), copied, c["name"]
+      want["holds"].each do |name, content|
+        path = File.join(target, name)
+        found = if File.symlink?(path) then "-> #{File.readlink(path)}"
+                elsif File.directory?(path) then "/"
+                else File.read(path)
+                end
+        assert_equal content, found, "#{c["name"]}: #{name}"
+      end
+      assert_equal want["holds"].size, tree(target).size, c["name"]
+    end
+  end
+
   # What a sandbox answers about its files before a large copy: +there+ has
   # the kind of each path, and perhaps the path that the system knows it by. A
   # read in one request is refused, as for any file of more than 1 MiB.
