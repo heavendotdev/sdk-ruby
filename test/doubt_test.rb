@@ -63,7 +63,7 @@ class DoubtTest < HeavenTest
       error, seen = failure(call, refusal(503, "unavailable", retry_after_seconds: 1), idempotency_key: "k")
       assert_doubt(name, error, 503, "unavailable")
       assert_equal "Refused with unavailable.", error.message # Heaven's own says what to do.
-      assert_equal [4, 1, ["k"]], [seen.size, seen.map(&:body).uniq.size, seen.map(&:key).uniq], name
+      assert_equal [6, 1, ["k"]], [seen.size, seen.map(&:body).uniq.size, seen.map(&:key).uniq], name
 
       error, seen = failure(call, refusal(503, "unavailable"), idempotency_key: "k")
       assert_doubt(name, error, 503, "unavailable")
@@ -74,9 +74,9 @@ class DoubtTest < HeavenTest
   def test_a_refusal_does_not_settle_what_an_earlier_try_did
     [:drop, [502, "<html>Bad gateway</html>"], [200, "cut sho"], refusal(503, "unavailable", retry_after_seconds: 1)].each do |first|
       # How often each refusal comes. A kept connection that closes is
-      # replaced at once, and is not one of the four tries.
+      # replaced at once, and is not one of the six tries.
       { refusal(403, "permission_missing", permission: "exec") => 1, refusal(409, "wrong_state", state: "paused") => 1,
-        refusal(429, "too_many_requests", retry_after_seconds: 1) => (first == :drop ? 4 : 3) }.each do |last, tries|
+        refusal(429, "too_many_requests", retry_after_seconds: 1) => (first == :drop ? 6 : 5) }.each do |last, tries|
         CHANGES.each do |name, call|
           error, seen = failure(call, first, last, idempotency_key: "k")
           code = last[1][:error][:code]
@@ -140,7 +140,7 @@ class DoubtTest < HeavenTest
     end
     # Being busy is one too, however often Heaven says so.
     error, seen = failure(CHANGES["exec"], refusal(429, "too_many_requests", retry_after_seconds: 1))
-    assert_equal [429, false, nil, 4], [error.status, error.outcome_unknown?, error.job, seen.size]
+    assert_equal [429, false, nil, 6], [error.status, error.outcome_unknown?, error.job, seen.size]
   end
 
   def test_a_read_changes_nothing_and_has_no_key

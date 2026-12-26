@@ -561,15 +561,17 @@ module Heaven
       change(request, "running", wait, timeout, idempotency_key)
     end
 
-    # Change when this sandbox pauses or stops by itself, at any time. What you
-    # leave out stays as it is.
+    # Change this sandbox's labels, or when it pauses or stops by itself, at any
+    # time. What you leave out stays as it is.
     # [idle_timeout_seconds] pauses it after this long without use. 0 is never.
     #                        It stays with the sandbox.
     # [stop_after_seconds] stops it this long after it started to run and keeps
     #                      its files. 0 removes the end time. It holds for one
     #                      run.
-    def update(idle_timeout_seconds: nil, stop_after_seconds: nil, idempotency_key: nil)
-      request = Contract.update_request(id, idle_timeout_seconds: idle_timeout_seconds, stop_after_seconds: stop_after_seconds)
+    # [labels] are the labels to change. A value sets that label and "" removes
+    #          it.
+    def update(idle_timeout_seconds: nil, stop_after_seconds: nil, labels: nil, idempotency_key: nil)
+      request = Contract.update_request(id, idle_timeout_seconds: idle_timeout_seconds, stop_after_seconds: stop_after_seconds, labels: labels)
       @api.client.call(request, idempotency_key: idempotency_key) { Sandbox.new(@api, _1) }
     end
 

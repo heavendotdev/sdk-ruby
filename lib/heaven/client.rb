@@ -50,15 +50,21 @@ module Heaven
     #           for. Defaults to 90 for sandbox files and 60 otherwise.
     # [open_timeout] seconds to connect, TLS included.
     # [max_retries] how many more times a request is sent when Heaven is busy
-    #               or restarting, or when the connection is lost. A change
+    #               or restarting, or when the connection is lost. Defaults
+    #               to 5, which outlasts a restart of the API. A change
     #               always carries the same idempotency key, so it is never
     #               done twice. Waits, streams and copies that have begun go on
     #               for up to 5 minutes.
     #
     # A client keeps a few connections open between calls and can be used by
     # several threads at once. #close closes them.
-    def initialize(api_key: nil, domain: nil, base_url: nil, timeout: nil, open_timeout: 10, max_retries: 3)
-      key = api_key || ENV["HEAVEN_API_KEY"]
+    def initialize(api_key: nil, domain: nil, base_url: nil, timeout: nil, open_timeout: 10, max_retries: 5)
+      # A key read from a file often ends in a newline. An error about any
+      # other character must not repeat the key.
+      key = (api_key || ENV["HEAVEN_API_KEY"])&.strip
+      if key&.match?(/[^!-~]/)
+        raise ArgumentError, "The project key has a space or another character that keys do not have. Copy the key again."
+      end
       if key.nil? && domain.nil? && base_url.nil?
         base_url, key, @project = project_login
       elsif key.to_s.empty?
@@ -68,6 +74,7 @@ module Heaven
       base_url ||= "https://#{domain || ENV.fetch('HEAVEN_DOMAIN', nil) || DEFAULT_DOMAIN}"
       @origin = checked_origin(base_url)
       @base_url = @origin.to_s.chomp("/")
+      @about = self.class.about(ENV)
       @api_key = key
       @timeout = timeout || 60
       @file_timeout = timeout || 90
@@ -98,6 +105,17 @@ module Heaven
     # if you may need to send it again. A key belongs to one change. Never use
     # it for another one, or in two programs at the same time.
     def self.new_idempotency_key = SecureRandom.uuid
+
+    # The headers that say which SDK, system, Ruby and coding agent send a
+    # request, or only the SDK after DO_NOT_TRACK.
+    def self.about(env) # :nodoc:
+      sdk = "heaven-ruby/#{VERSION}"
+      return { "User-Agent" => sdk, "DNT" => "1" } unless ["", "0"].include?(env["DO_NOT_TRACK"].to_s)
+
+      agent = Contract::AGENTS.find { |variable, _| !env[variable].to_s.empty? }
+      words = [RbConfig::CONFIG["host_os"], RbConfig::CONFIG["host_cpu"], "ruby/#{RUBY_VERSION}", agent&.last]
+      { "User-Agent" => "#{sdk} (#{words.compact.join('; ')})" }
+    end
 
     # Send one request and return its decoded answer, or raise a
     # Heaven::Error. Every other method is built on it.
@@ -152,8 +170,7 @@ module Heaven
       end
       target = checked_path(path)
       target += "?#{URI.encode_www_form(query)}" unless query.empty?
-      headers = { "Authorization" => "Bearer #{@api_key}", "Accept" => "application/json",
-                  "User-Agent" => "heaven-ruby/#{VERSION} ruby/#{RUBY_VERSION}" }
+      headers = { "Authorization" => "Bearer #{@api_key}", "Accept" => "application/json", **@about }
       change = false if method == "GET"
       key = if method != "GET" && idempotency_key != false then idempotency_key || self.class.new_idempotency_key end
       headers["Idempotency-Key"] = key if key

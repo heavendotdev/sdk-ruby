@@ -4,21 +4,21 @@ require_relative "test_helper"
 
 # What the SDK sends again, and what it does not.
 class ClientTest < HeavenTest
-  def test_passing_trouble_is_sent_again_three_times_with_the_same_key
+  def test_passing_trouble_is_sent_again_five_times_with_the_same_key
     { "a busy sandbox" => [refusal(409, "sandbox_busy", retry_after_seconds: 1), 1],
       "a restart" => [refusal(503, "unavailable", retry_after_seconds: 2), 2],
       "too many starts" => [refusal(429, "too_many_starts", retry_after_seconds: 60, limit: 60), 60],
       "a proxy without Heaven" => [[502, "<html>Bad gateway</html>"], 0],
       "a lost connection" => [:drop, 0],
       "an answer that was cut short" => [[200, '{"sandbox":"s"'], 0] }.each do |name, (reply, asked)|
-      failures = 3
+      failures = 5
       fake = nil
       client, fake = serve { fake.seen.size <= failures ? reply : sandbox("running") }
       assert_equal "running", client.sandboxes.create("web").state, name
-      assert_equal 4, fake.seen.size, name
+      assert_equal 6, fake.seen.size, name
       assert_equal 1, fake.seen.map(&:key).uniq.size
       assert_equal [{ "name" => "web" }], fake.seen.map(&:json).uniq
-      [0.5, 1, 2].each_with_index do |step, i|
+      [0.5, 1, 2, 4, 5].each_with_index do |step, i|
         assert_includes (step / 2.0 - 0.001)..(step * 1.5 + 0.001), fake.seen[i + 1].at - fake.seen[i].at - asked, name
       end
 
@@ -28,7 +28,7 @@ class ClientTest < HeavenTest
       # A kept connection that closes without an answer is tried once more
       # at once on a new one. That try does not count.
       kept = reply == :drop ? 1 : 0
-      assert_equal 4 + kept, fake.seen.size, name
+      assert_equal 6 + kept, fake.seen.size, name
       assert_equal 1, fake.seen.map(&:key).uniq.size
       assert_equal fake.seen[0].at, fake.seen[kept].at
     end
@@ -71,5 +71,16 @@ class ClientTest < HeavenTest
     assert_equal({}, client.request("POST", "/v2/sandboxes", body: {}))
     assert_equal ["Bearer project-key", 1], [fake.seen[0].headers["authorization"], fake.seen.size]
     assert fake.seen[0].key
+  end
+
+  def test_a_request_says_which_system_and_agent_sent_it
+    client, fake = serve([200, {}])
+    client.request("GET", "/v2/sandboxes")
+    assert_equal Heaven::Client.about(ENV)["User-Agent"], fake.seen[0].headers["user-agent"]
+    sdk = "heaven-ruby/#{Heaven::VERSION}"
+    system = "#{RbConfig::CONFIG['host_os']}; #{RbConfig::CONFIG['host_cpu']}; ruby/#{RUBY_VERSION}"
+    assert_equal({ "User-Agent" => "#{sdk} (#{system}; claude-code)" }, Heaven::Client.about({ "CLAUDECODE" => "1", "CURSOR_AGENT" => "private" }))
+    assert_equal({ "User-Agent" => "#{sdk} (#{system})" }, Heaven::Client.about({ "DO_NOT_TRACK" => "0" }))
+    assert_equal({ "User-Agent" => sdk, "DNT" => "1" }, Heaven::Client.about({ "CLAUDECODE" => "1", "DO_NOT_TRACK" => "1" }))
   end
 end

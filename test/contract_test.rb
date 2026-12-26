@@ -322,7 +322,7 @@ class ContractTest < HeavenTest
       %w[field permission state run limit missing_micros retry_after_seconds].each do |name|
         assert_nil error.public_send(name), "#{example['name']}: #{name}" unless problem.key?(name)
       end
-      assert_equal example["again"] ? 4 : 1, fake.seen.size, example["name"]
+      assert_equal example["again"] ? 6 : 1, fake.seen.size, example["name"]
       assert_equal [1, 1], [fake.seen.map(&:key).uniq.size, fake.seen.map(&:body).uniq.size], example["name"]
       assert_equal example["known"], CONTRACT::PROBLEM_CODES.key?(problem["code"])
     end

@@ -35,7 +35,7 @@ class HeavenTest < Minitest::Test
   def job(...) = FakeHeaven.job(...)
 
   # A stand-in and a client of it.
-  def serve(*script, max_retries: 3, &answer)
+  def serve(*script, max_retries: 5, &answer)
     fake = FakeHeaven.new(*script, &answer)
     @fakes << fake
     [Heaven::Client.new(api_key: "project-key", base_url: fake.url, max_retries: max_retries), fake]

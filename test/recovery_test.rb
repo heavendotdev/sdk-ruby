@@ -130,12 +130,12 @@ class RecoveryTest < HeavenTest
 
   def test_a_change_whose_answer_was_lost_is_sent_again_with_its_key_and_made_once
     CHANGES.each_key do |change|
-      fake, line, id, call = start(change, reply: :drop, everything: true)
+      fake, line, id, call = start(change, reply: :drop, seconds: 30, everything: true)
       @began = TestClock.now # Heaven is away from the start.
       error = assert_fails(code: "no_answer") { call.call }
       key = error.idempotency_key
       assert_match(/Send it again with idempotency key #{key}/, error.message)
-      TestClock.time += 10
+      TestClock.time += 30
       result = call.call(idempotency_key: key)
       assert_equal [id, "running", "r0"], [result.id, result.state, result.run], change
       posts = fake.seen.select { _1.method == "POST" }

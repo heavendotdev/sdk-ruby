@@ -69,6 +69,22 @@ module Heaven
       "unavailable" => 503,
     }.freeze
 
+    # The variables that coding agents set for the programs they run, and the
+    # agents' names.
+    AGENTS = {
+      "CLAUDECODE" => "claude-code",
+      "CODEX_THREAD_ID" => "codex",
+      "CODEX_SESSION_ID" => "codex",
+      "CODEX_SANDBOX" => "codex",
+      "CURSOR_AGENT" => "cursor",
+      "GEMINI_CLI" => "gemini-cli",
+      "COPILOT_AGENT_SESSION_ID" => "copilot",
+      "OPENCODE" => "opencode",
+      "OPENCODE_SESSION_ID" => "opencode",
+      "CLINE_ACTIVE" => "cline",
+      "GOOSE_TERMINAL" => "goose",
+    }.freeze
+
     # Prints no field, because it can hold a customer's data or a secret.
     module Quiet
       def inspect = "#<#{self.class.name}>"
@@ -202,9 +218,9 @@ module Heaven
     end
 
     # PATCH /v2/sandboxes/{sandbox}
-    def update_request(sandbox, idle_timeout_seconds: nil, stop_after_seconds: nil)
+    def update_request(sandbox, idle_timeout_seconds: nil, labels: nil, stop_after_seconds: nil)
       Request.new(operation: "update", verb: "PATCH", path: "/v2/sandboxes/#{id(sandbox)}",
-                  body: { idle_timeout_seconds: idle_timeout_seconds, stop_after_seconds: stop_after_seconds }.compact)
+                  body: { idle_timeout_seconds: idle_timeout_seconds, labels: labels, stop_after_seconds: stop_after_seconds }.compact)
     end
 
     # POST /v2/runs/{run}/cancel
